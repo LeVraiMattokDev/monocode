@@ -42,6 +42,14 @@ import {
   type AppSessionListing,
   type AppSessionPlacement,
 } from "../features/agent-app/model/agentApp";
+import {
+  EXTERNAL_ACTIONS,
+  configureExternalAccess,
+  externalProjects,
+  externalSource,
+  listExternalProjects,
+  loadExternalAccessEnabled,
+} from "../features/agent-app/model/externalAccess";
 import { submitWithSettlement } from "./model/managedSubmission";
 import {
   submitAfterProjectSync,
@@ -11246,11 +11254,27 @@ function Workspace({
             payload.input,
           );
         }
-        if (payload.namespace !== "app")
+        const external = payload.namespace === "external";
+        if (payload.namespace !== "app" && !external)
           throw new Error("Unknown CLI namespace");
-        const source = sessionsRef.current.find(
-          (session) => session.id === payload.sessionId,
-        );
+        if (external) {
+          if (!loadExternalAccessEnabled())
+            throw new Error("External assistant access is off in MonoCode");
+          if (!EXTERNAL_ACTIONS.has(payload.action))
+            throw new Error(
+              `External assistants cannot use ${payload.action}`,
+            );
+          if (payload.action === "projects.list")
+            return listExternalProjects(
+              sessionsRef.current,
+              sessionNeedsInput,
+            );
+        }
+        const source = external
+          ? externalSource()
+          : sessionsRef.current.find(
+              (session) => session.id === payload.sessionId,
+            );
         if (
           !source ||
           source.inboxAsk ||
@@ -11266,10 +11290,17 @@ function Workspace({
             throw new Error("Request ID was already used with different input");
           return previous.promise;
         }
-        const sourceMono =
-          monoForSession(source.id) ?? findMono(habitRunMono(source.id) ?? "");
+        const sourceMono = external
+          ? undefined
+          : (monoForSession(source.id) ??
+            findMono(habitRunMono(source.id) ?? ""));
+        const externalProjectPaths = external ? externalProjects() : undefined;
         const canAccessProject = (cwd: string) =>
-          canAccessAgentAppProject(source, cwd, sourceMono?.projects);
+          canAccessAgentAppProject(
+            source,
+            cwd,
+            externalProjectPaths ?? sourceMono?.projects,
+          );
         const sourceTurn = turnGen.current.get(source.id) ?? 0;
         const sourceTurns = isMonoSession(source.id)
           ? groupMonoTurns(source.blocks)
@@ -11429,6 +11460,7 @@ function Workspace({
                   harness: session.harness,
                   model: session.model,
                   busy: false,
+                  status: "idle",
                   hasDraft: !!session.draft,
                   archived: !!session.archived,
                 });
@@ -11446,6 +11478,11 @@ function Workspace({
                   harness: session.harness,
                   model: session.model,
                   busy: !!session.busy,
+                  status: sessionNeedsInput(session)
+                    ? "needs-input"
+                    : session.busy
+                      ? "working"
+                      : "idle",
                   hasDraft: !!sessionDraftBlock(session),
                   archived: byId.get(session.id)?.archived ?? false,
                 });
@@ -11657,6 +11694,8 @@ function Workspace({
             isMono: (id) => isMonoSession(id),
             isHabitRun: (id) => isHabitRun(id),
             monoOf: (id) => {
+              if (externalProjectPaths && id === source.id)
+                return { id, projects: externalProjectPaths };
               const mono =
                 monoForSession(id) ?? findMono(habitRunMono(id) ?? "");
               return (
@@ -11715,6 +11754,13 @@ function Workspace({
     return () => {
       void listening.then((unlisten) => unlisten());
     };
+  }, []);
+
+  // External assistants reach this window through `monocode mcp`. Re-issue
+  // their access on every launch: the control port changes each time.
+  useEffect(() => {
+    if (loadExternalAccessEnabled())
+      void configureExternalAccess(true).catch(console.error);
   }, []);
 
   const confirmingOrchestration = useRef(new Set<string>());

@@ -14,5 +14,10 @@ fn main() {
             std::env::args().skip(2).collect(),
         ));
     }
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        std::process::exit(monocode_lib::mcp_server::run(
+            std::env::args().skip(2).collect(),
+        ));
+    }
     monocode_lib::run()
 }
