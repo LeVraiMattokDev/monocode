@@ -1,5 +1,10 @@
 import { NO_BRANCH_LABEL } from "../../features/source-control/model/worktrees";
 import {
+  THREAD_STATUS_LABEL,
+  orderThreadsByStatus,
+  threadStatusGroup,
+} from "../../features/sessions/model/threadStatusGroups";
+import {
   type WorktreeFocus,
   inWorktreeFocus,
   useWorktreeFocus,
@@ -857,10 +862,23 @@ function SidebarComponent({
       .map((reminder) => reminder.sessionId),
     collapsed: reminderSessionsCollapsed,
   };
-  const ungroupedVisible = ungroupedSessions(
+  // The Focused list puts threads waiting on the user, still working, or
+  // finished but unread ahead of the rest, under their own headings.
+  const threadStatusOf = (id: string) =>
+    inset
+      ? threadStatusGroup(id, {
+          needsInput: listedApprovalSessionIds,
+          working: listedBusySessionIds,
+          finished: unseenFinishedIds,
+        })
+      : undefined;
+  const looseSessions = ungroupedSessions(
     listedVisibleSessions,
     sessionFolders,
   ).filter((session) => !reminderIds.has(session.id));
+  const ungroupedVisible = inset
+    ? orderThreadsByStatus(looseSessions, threadStatusOf)
+    : looseSessions;
   const activeUngroupedIndex = ungroupedVisible.findIndex(
     (session) => session.id === activeListedSessionId,
   );
@@ -902,7 +920,10 @@ function SidebarComponent({
     let previous: string | undefined;
     sessionListEntries.forEach((entry, index) => {
       if (entry.kind !== "session") return;
-      const label = sessionAgeLabel(entry.session.updatedAt, now);
+      const status = threadStatusOf(entry.session.id);
+      const label = status
+        ? THREAD_STATUS_LABEL[status]
+        : sessionAgeLabel(entry.session.updatedAt, now);
       if (label !== previous) looseSessionLabels.set(index, label);
       previous = label;
     });
