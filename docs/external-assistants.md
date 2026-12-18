@@ -15,16 +15,15 @@ send follow-ups, stop or archive a thread, and file threads into folders.
    {
      "mcpServers": {
        "monocode": {
-         "command": "C:\\Program Files\\MonoCode\\monocode.exe",
+         "command": "C:\\Program Files\\MonoCode\\MonoCode.exe",
          "args": ["mcp"]
        }
      }
    }
    ```
 
-   On macOS the command is inside the app bundle
-   (`/Applications/MonoCode.app/Contents/MacOS/monocode`); on Linux it is the
-   installed `monocode` binary.
+   Settings shows the exact path of the MonoCode executable on this
+   computer; use it as `command`.
 
 `monocode mcp` is a stdio MCP server built into the desktop executable. It
 holds no state: each tool call is forwarded to the running app over the local
