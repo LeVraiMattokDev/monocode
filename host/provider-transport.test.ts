@@ -158,6 +158,7 @@ describe("existing providers over headless process I/O", () => {
       hermes: binary,
       antigravity: binary,
       devin: binary,
+      gemini: binary,
     });
     configureChildBackend(backend);
     release = await acquireHarnessBridge();
@@ -262,7 +263,15 @@ describe("existing providers over headless process I/O", () => {
     },
   );
 
-  it.each(["cursor", "grok", "fx", "hermes", "antigravity", "devin"] as const)(
+  it.each([
+    "cursor",
+    "grok",
+    "fx",
+    "hermes",
+    "antigravity",
+    "devin",
+    "gemini",
+  ] as const)(
     "completes a %s turn over the headless ACP transport",
     async (harness) => {
       const project = await engine.openProject(directory);

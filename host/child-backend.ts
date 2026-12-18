@@ -355,7 +355,12 @@ export class HostChildBackend implements ChildBackend {
         stdio: ["pipe", "pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: true,
-        env: { ...process.env, MONOCODE_HOST: "1" },
+        env: {
+          ...process.env,
+          MONOCODE_HOST: "1",
+          // Gemini must never open a Google login in a browser nobody sees.
+          ...(args.binaryProvider === "gemini" ? { NO_BROWSER: "true" } : {}),
+        },
       },
     );
     this.children.set(id, child);

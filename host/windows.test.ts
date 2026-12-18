@@ -62,6 +62,21 @@ it("runs npm provider entry points directly with literal arguments and bundled N
   ).rejects.toThrow("Unsupported");
 });
 
+it("runs the npm Gemini CLI entry point behind gemini.cmd", async () => {
+  const directory = temporary();
+  const entry = join(
+    directory,
+    "node_modules/@google/gemini-cli/dist/index.js",
+  );
+  mkdirSync(join(directory, "node_modules/@google/gemini-cli/dist"), {
+    recursive: true,
+  });
+  writeFileSync(entry, "");
+  await expect(
+    providerLaunch(join(directory, "gemini.cmd"), ["--acp"], "win32"),
+  ).resolves.toEqual({ command: process.execPath, args: [entry, "--acp"] });
+});
+
 it("uses an unlimited, unelevated per-user task and preserves literal paths", () => {
   const options = {
     directory: "C:\\Users\\Nick's $PC\\.monocode-host",
