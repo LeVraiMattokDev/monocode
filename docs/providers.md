@@ -18,6 +18,19 @@ Follow each provider’s linked installation guide for platform requirements and
 
 One provider is enough. MonoCode probes for each CLI at startup and disables the ones it can’t find, with a hint about how to install them, so a missing Codex doesn’t stop you from working on anything else.
 
+## Windows
+
+Antigravity ships a POSIX-only binary, so MonoCode hides it on Windows. It is the only provider MonoCode hides there; use the Gemini CLI for Google's models instead. Whether a provider's own CLI supports Windows is up to that provider, so check its install guide.
+
+## Working across providers
+
+Providers can work on the same task without copying anything by hand:
+
+- **Second opinion** asks one other model to review a finished turn in the same working copy, in a pane beside the thread.
+- **Relay review** hands a finished turn to the other big providers (Claude, ChatGPT through Codex, Gemini) one after another. Each reviewer sees what is on disk and the earlier reviewers' findings, and the relay stops if a review fails or is stopped. Only installed providers take part.
+- **Handoff** moves a thread to another provider and keeps its history.
+- **`/orchestrator`** lets a lead thread plan a task and start worker threads on any installed provider and model. Workers on Cursor follow the same Composer and Grok rule as above, because they pick from the same model list.
+
 Once a provider is installed and signed in, open a project folder in MonoCode, choose that agent, and send a message. For sessions on another machine, install and authenticate the providers on the host as described in [remote access](remote-access.md).
 
 To run MonoCode from a checkout, see [building from source](building.md). Return to the [README](../README.md) for desktop downloads.
