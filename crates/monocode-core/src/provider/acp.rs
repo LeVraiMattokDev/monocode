@@ -56,6 +56,11 @@ pub(super) struct State {
     cursor_agents: std::collections::HashSet<String>,
     /// A policy refusal raised while reading an update; ends the turn.
     cursor_refusal: Option<String>,
+    /// How many models Cursor has announced on its own, and how many it had
+    /// when the pending request left: a reply that an announcement overtook
+    /// confirms nothing.
+    cursor_announced: u64,
+    cursor_asked: u64,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
@@ -204,6 +209,7 @@ impl Protocol {
         self.acp.stage = stage;
         self.acp.pending_method = method;
         self.acp.pending_params = params.clone();
+        self.acp.cursor_asked = self.acp.cursor_announced;
         let seconds = if self.probe {
             match (self.request.kind, stage) {
                 (Kind::Devin, Stage::ThoughtProbe) => Some(5),
@@ -247,6 +253,9 @@ impl Protocol {
         self.acp.options.clear();
         self.acp.settings_applied = false;
         self.acp.spent_effort = false;
+        self.acp.cursor_tool_models.clear();
+        self.acp.cursor_agents.clear();
+        self.acp.cursor_refusal = None;
         let setup = self.acp.setup.clone();
         self.acp_options(&setup)?;
         self.acp_next(stdin)
@@ -837,6 +846,17 @@ impl Protocol {
                 if let Some(refusal) = self.acp.cursor_refusal.take() {
                     return Err(refusal);
                 }
+            } else if method == "session/update"
+                && self.request.kind == Kind::Cursor
+                && self.acp.stage == Stage::Configure
+                && v["params"]["sessionId"]
+                    .as_str()
+                    .is_none_or(|id| id == self.acp.session)
+            {
+                // Between the settings and the prompt nothing renders, but a
+                // model Cursor moves to still counts: the check before the
+                // prompt reads it.
+                self.cursor_take_announcement(&v["params"]["update"]);
             }
             return Ok(events);
         }
@@ -973,11 +993,20 @@ impl Protocol {
                 if result["configOptions"].is_array() {
                     self.acp.setup["configOptions"] = result["configOptions"].clone();
                 } else if self.request.kind == Kind::Cursor {
+                    // Cursor announced a model after this request left: the
+                    // announcement is newer than the value that was asked.
+                    let announced = (self.acp.cursor_announced != self.acp.cursor_asked)
+                        .then(|| self.acp.cursor_model.clone())
+                        .flatten();
                     remember_cursor_value(
                         &mut self.acp.setup,
                         self.acp.pending_method,
                         &self.acp.pending_params,
                     );
+                    if let Some(model) = announced {
+                        self.cursor_note_model(model);
+                        self.acp.cursor_announced -= 1;
+                    }
                 }
                 if self.request.kind == Kind::Cursor {
                     let params = &self.acp.pending_params;
@@ -995,7 +1024,9 @@ impl Protocol {
                         _ => None,
                     };
                     if let Some(model) = confirmed {
-                        self.acp.cursor_model = Some(model.to_owned());
+                        if self.acp.cursor_announced == self.acp.cursor_asked {
+                            self.acp.cursor_model = Some(model.to_owned());
+                        }
                     }
                     // What Cursor echoes back is newer than what was asked.
                     if result["configOptions"].is_array() {
@@ -1169,19 +1200,16 @@ impl Protocol {
                     .or_else(|| update["modelId"].as_str())
                 {
                     events.push(Event::Model(model.into()));
-                    if self.request.kind == Kind::Cursor {
-                        self.cursor_note_model(model.to_owned());
-                    }
+                }
+                if self.request.kind == Kind::Cursor {
+                    self.cursor_take_announcement(update);
                 }
             }
             "config_option_update" | "config_options_update" => {
-                if update["configOptions"].is_array() {
+                if self.request.kind == Kind::Cursor {
+                    self.cursor_take_announcement(update);
+                } else if update["configOptions"].is_array() {
                     self.acp.setup["configOptions"] = update["configOptions"].clone();
-                    if self.request.kind == Kind::Cursor {
-                        if let Some(model) = cursor_option_model(&self.acp.setup) {
-                            self.cursor_note_model(model);
-                        }
-                    }
                 }
             }
             "plan" => {
@@ -1646,9 +1674,69 @@ impl Protocol {
             !model.eq_ignore_ascii_case("inherit") && !crate::catalog::cursor_model_allowed(model)
         })
     }
+    /// Reads a model announcement out of a `session/update`, whatever the
+    /// turn is doing. Returns whether the update was one.
+    fn cursor_take_announcement(&mut self, update: &Value) -> bool {
+        match update["sessionUpdate"].as_str() {
+            Some("current_model_update") => {
+                let Some(model) = update["currentModelId"]
+                    .as_str()
+                    .or_else(|| update["current_model_id"].as_str())
+                    .or_else(|| update["modelId"].as_str())
+                else {
+                    return false;
+                };
+                self.cursor_note_model(model.to_owned());
+                true
+            }
+            Some("config_option_update" | "config_options_update")
+                if update["configOptions"].is_array() =>
+            {
+                self.acp.setup["configOptions"] = update["configOptions"].clone();
+                if let Some(model) = cursor_option_model(&self.acp.setup) {
+                    self.cursor_note_model(model);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Reads what Cursor sent while no turn was running, before the next
+    /// one starts: a model it moved to must be known before the prompt.
+    /// Returns the lines that are not notifications, for the turn to read.
+    pub(super) fn cursor_read_idle(
+        &mut self,
+        lines: impl IntoIterator<Item = Vec<u8>>,
+    ) -> VecDeque<Vec<u8>> {
+        let mut kept = VecDeque::new();
+        for line in lines {
+            let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+                kept.push_back(line);
+                continue;
+            };
+            if value["method"].is_string() && value.get("id").is_none() {
+                if value["method"] == "session/update"
+                    && value["params"]["sessionId"]
+                        .as_str()
+                        .is_none_or(|id| id == self.acp.session)
+                {
+                    self.cursor_take_announcement(&value["params"]["update"]);
+                }
+                // Other notifications belong to the turn that ended.
+                continue;
+            }
+            kept.push_back(line);
+        }
+        // No turn is running: the check before the prompt decides.
+        self.acp.cursor_refusal = None;
+        kept
+    }
     /// Takes in a model Cursor announced on its own, so that the next prompt
-    /// is checked against it, and ends a turn that moved to a blocked model.
+    /// is checked against it, and ends a running turn that moved to a
+    /// blocked model. While settings are still being sent the check before
+    /// the prompt decides instead, on the model left after all of them.
     fn cursor_note_model(&mut self, model: String) {
+        self.acp.cursor_announced += 1;
         self.acp.setup["models"]["currentModelId"] = json!(model);
         let option = cursor_model_option(&self.acp.setup).map(|o| config_id(o).to_owned());
         if let (Some(option), Some(options)) =
@@ -1660,7 +1748,9 @@ impl Protocol {
                 }
             }
         }
-        if !crate::catalog::cursor_model_allowed(&model) {
+        if matches!(self.acp.stage, Stage::Prompt | Stage::Background)
+            && !crate::catalog::cursor_model_allowed(&model)
+        {
             self.acp.cursor_refusal = Some(cursor_model_refusal(&model));
         }
         self.acp.cursor_model = Some(model);
@@ -2204,6 +2294,121 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.acp.cursor_model.as_deref(), Some("grok-4.6"));
+    }
+    /// A Composer session whose model selection is still waiting for a reply.
+    fn cursor_configuring() -> (Protocol, Vec<u8>, Value) {
+        let (p, mut out, events) = cursor_session(
+            Some("composer-2"),
+            json!({"configOptions":[{"id":"model","category":"model","currentValue":"composer-2"}]}),
+        );
+        events.unwrap();
+        let select = last(&mut out);
+        assert_eq!(select["method"], "session/set_config_option");
+        assert!(p.acp.stage == Stage::Configure);
+        (p, out, select)
+    }
+    fn prompted(out: &[u8]) -> bool {
+        String::from_utf8_lossy(out).contains("session/prompt")
+    }
+    #[test]
+    fn cursor_never_prompts_on_a_model_announced_while_settings_were_sent() {
+        for update in [
+            json!({"sessionUpdate":"current_model_update","currentModelId":"claude-opus-5"}),
+            json!({"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","currentValue":"claude-opus-5"}]}),
+        ] {
+            let (mut p, mut out, select) = cursor_configuring();
+            // Announced before the selection is answered: nothing is cut
+            // yet, the settings are not all in.
+            cursor_update(&mut p, update).unwrap();
+            assert_eq!(p.acp.cursor_model.as_deref(), Some("claude-opus-5"));
+            // The empty reply must not put Composer back over it.
+            let error = (|| {
+                p.frame(json!({"id":select["id"],"result":{}}), &mut out)?;
+                cursor_until_prompt(&mut p, &mut out)
+            })()
+            .unwrap_err();
+            assert!(error.contains("claude-opus-5"), "{error}");
+            assert!(!prompted(&out));
+        }
+    }
+    #[test]
+    fn cursor_prompts_when_a_later_setting_brings_the_model_back() {
+        let (mut p, mut out, select) = cursor_configuring();
+        // A blocked model passes by while settings are sent, then Cursor
+        // lands on an allowed one: only the model left at the end counts.
+        cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"current_model_update","currentModelId":"claude-opus-5"}),
+        )
+        .unwrap();
+        cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"current_model_update","currentModelId":"grok-4.6"}),
+        )
+        .unwrap();
+        p.frame(json!({"id":select["id"],"result":{}}), &mut out)
+            .unwrap();
+        cursor_until_prompt(&mut p, &mut out).unwrap();
+        assert_eq!(p.acp.cursor_model.as_deref(), Some("grok-4.6"));
+    }
+    #[test]
+    fn cursor_trusts_the_options_echoed_by_the_selection_reply() {
+        let (mut p, mut out, select) = cursor_configuring();
+        let error = p
+            .frame(
+                json!({"id":select["id"],"result":{"configOptions":[{"id":"model","category":"model","currentValue":"gpt-5.4"}]}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(error.contains("gpt-5.4"), "{error}");
+        assert!(!prompted(&out));
+    }
+    #[test]
+    fn cursor_reads_what_arrived_between_turns_before_a_warm_prompt() {
+        let (mut p, mut out, select) = cursor_configuring();
+        p.frame(json!({"id":select["id"],"result":{}}), &mut out)
+            .unwrap();
+        let prompt = cursor_until_prompt(&mut p, &mut out).unwrap();
+        p.frame(
+            json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+            &mut out,
+        )
+        .unwrap();
+        out.clear();
+        // While idle, Cursor moves to a blocked model. The next turn asks
+        // for no model, so nothing would select Composer again.
+        let line = |value: Value| serde_json::to_vec(&value).unwrap();
+        let reply = line(json!({"id":99,"result":{}}));
+        let kept = p.cursor_read_idle([
+            line(json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}}}})),
+            line(json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"current_model_update","currentModelId":"claude-opus-5"}}})),
+            reply.clone(),
+        ]);
+        // Replies and requests stay for the turn to read.
+        assert_eq!(kept, VecDeque::from([reply]));
+        p.request.model = None;
+        let error = p.acp_resume_warm(&mut out).unwrap_err();
+        assert!(error.contains("claude-opus-5"), "{error}");
+        assert!(!prompted(&out));
+        // Another session's announcement is not this one's.
+        p.acp.cursor_model = Some("composer-2".into());
+        p.cursor_read_idle([line(
+            json!({"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"current_model_update","currentModelId":"claude-opus-5"}}}),
+        )]);
+        p.acp_resume_warm(&mut out).unwrap();
+        assert!(prompted(&out));
+    }
+    #[test]
+    fn cursor_forgets_subagent_calls_between_warm_turns() {
+        let mut p = cursor_prompting();
+        p.acp.cursor_model = Some("composer-2".into());
+        p.acp
+            .cursor_tool_models
+            .insert("call".into(), "claude-opus-5".into());
+        p.acp.cursor_agents.insert("other".into());
+        p.acp_resume_warm(&mut Vec::new()).unwrap();
+        assert!(p.acp.cursor_tool_models.is_empty());
+        assert!(p.acp.cursor_agents.is_empty());
     }
     fn cursor_prompting() -> Protocol {
         let mut p = protocol(Kind::Cursor);

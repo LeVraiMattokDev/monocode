@@ -1610,12 +1610,20 @@ fn run_operation(
         pending.push(Event::SessionId(id));
     }
     let mut stop_confirmed = false;
+    let mut backlog = std::collections::VecDeque::new();
     let result = (|| {
         protocol.probe = probe;
         protocol.compact = compact;
         protocol.command_probe = command_probe;
         if warm {
             if protocol.request.kind.is_acp() {
+                if protocol.request.kind == Kind::Cursor {
+                    // Cursor may have changed model while idle; that must be
+                    // read before this turn's prompt can leave.
+                    backlog = protocol.cursor_read_idle(
+                        std::iter::from_fn(|| rx.try_recv().ok()).filter_map(Result::ok),
+                    );
+                }
                 protocol.acp_resume_warm(&mut stdin)?;
             } else if protocol.request.kind.is_pi() {
                 protocol.pi_start(&mut stdin)?;
@@ -1690,7 +1698,11 @@ fn run_operation(
             if protocol.request.settings.text_only && started.elapsed() >= Duration::from_secs(45) {
                 return Err("Background text request timed out".into());
             }
-            match rx.recv_timeout(TICK) {
+            let next = match backlog.pop_front() {
+                Some(line) => Ok(Ok(line)),
+                None => rx.recv_timeout(TICK),
+            };
+            match next {
                 Ok(Ok(line)) => {
                     let value: Value = match serde_json::from_slice(&line) {
                         Ok(value) => value,
