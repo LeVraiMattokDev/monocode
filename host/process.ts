@@ -1,5 +1,12 @@
 import { createReadStream } from "node:fs";
-import { access, readFile, realpath, readlink, stat } from "node:fs/promises";
+import {
+  access,
+  open,
+  readFile,
+  realpath,
+  readlink,
+  stat,
+} from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -252,6 +259,21 @@ export async function resolveProvider(
 /** npm's Windows .cmd wrappers cannot be spawned directly. Run their known
  * package entry point with the bundled Node, preserving argv without a shell.
  * Custom .cmd/.bat wrappers are deliberately not interpreted as shell text. */
+/** True for a Windows executable, by extension or by its `MZ` header. */
+async function isNativeEntry(entry: string): Promise<boolean> {
+  const extension = extname(entry).toLowerCase();
+  if ([".exe", ".com"].includes(extension)) return true;
+  if ([".js", ".cjs", ".mjs"].includes(extension)) return false;
+  const handle = await open(entry, "r");
+  try {
+    const header = Buffer.alloc(2);
+    const { bytesRead } = await handle.read(header, 0, 2, 0);
+    return bytesRead === 2 && header.toString("latin1") === "MZ";
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function providerLaunch(
   command: string,
   args: string[],
@@ -260,6 +282,9 @@ export async function providerLaunch(
   if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
     const provider = basename(command, extname(command)).toLowerCase();
     const entry = await npmEntry(dirname(command), provider);
+    // Packages may ship a native binary (Claude Code declares
+    // bin/claude.exe); only scripts go through Node.
+    if (await isNativeEntry(entry)) return { command: entry, args };
     return { command: process.execPath, args: [entry, ...args] };
   }
   if (/\.(cjs|mjs|js)$/i.test(command))

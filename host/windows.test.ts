@@ -83,6 +83,47 @@ it("runs the entry point the Gemini CLI package declares", async () => {
   });
 });
 
+it("runs a native entry point directly instead of through Node", async () => {
+  // @anthropic-ai/claude-code 2.1 declares `bin: { claude: "bin/claude.exe" }`.
+  const directory = temporary();
+  const root = join(directory, "node_modules/@anthropic-ai/claude-code");
+  mkdirSync(join(root, "bin"), { recursive: true });
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { claude: "bin/claude.exe" } }),
+  );
+  writeFileSync(join(root, "bin/claude.exe"), "MZ\x90\x00native");
+  await expect(
+    providerLaunch(join(directory, "claude.cmd"), ["-p", "hi"], "win32"),
+  ).resolves.toEqual({
+    command: join(root, "bin/claude.exe"),
+    args: ["-p", "hi"],
+  });
+
+  // Without an extension, the MZ header still marks a native binary.
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { claude: "bin/claude" } }),
+  );
+  writeFileSync(join(root, "bin/claude"), "MZ\x90\x00native");
+  await expect(
+    providerLaunch(join(directory, "claude.cmd"), [], "win32"),
+  ).resolves.toEqual({ command: join(root, "bin/claude"), args: [] });
+
+  // A script entry still runs through Node.
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { claude: "cli.js" } }),
+  );
+  writeFileSync(join(root, "cli.js"), "");
+  await expect(
+    providerLaunch(join(directory, "claude.cmd"), [], "win32"),
+  ).resolves.toEqual({
+    command: process.execPath,
+    args: [join(root, "cli.js")],
+  });
+});
+
 it("falls back to older Gemini CLI layouts without a manifest", async () => {
   const directory = temporary();
   const entry = join(
