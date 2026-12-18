@@ -1,4 +1,5 @@
 import { homeDir } from "../../../../platform/tauri/fs";
+import { filterCursorModels } from "../../../../features/sessions/model/modelPolicy";
 import {
   setHarnessModels,
   type AgentModel,
@@ -42,7 +43,12 @@ export function refreshCursorCatalog(): Promise<void> {
   return inflight;
 }
 
+/** Cursor's live catalog, limited to the models Monocode lets Cursor run. */
 export async function discoverCursorModels(workingDirectory?: string): Promise<AgentModel[]> {
+  return filterCursorModels(await discoverAllCursorModels(workingDirectory));
+}
+
+async function discoverAllCursorModels(workingDirectory?: string): Promise<AgentModel[]> {
   const fromAcp = await discoverViaAcp(workingDirectory).catch((error: unknown) => {
     console.debug("[monocode] cursor ACP catalog failed", error);
     return [];

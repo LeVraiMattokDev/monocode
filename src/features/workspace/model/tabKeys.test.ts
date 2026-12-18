@@ -41,6 +41,24 @@ function key(
 }
 
 describe("tabCommand", () => {
+  it("lets Windows AltGr characters through on French and Swiss layouts", () => {
+    // Windows reports AltGr as Ctrl+Alt, and these layouts need it for
+    // brackets, braces, @, # and the backtick.
+    for (const [char, code] of [
+      ["[", "Digit5"],
+      ["]", "Minus"],
+      ["{", "Digit4"],
+      ["}", "Equal"],
+      ["@", "Digit0"],
+      ["#", "Digit3"],
+      ["`", "Digit7"],
+    ]) {
+      expect(
+        tabCommand(key({ key: char, code, ctrlKey: true, altKey: true })),
+      ).toBeNull();
+    }
+  });
+
   it("archives with Cmd+Shift+A or Ctrl+Shift+A", () => {
     expect(tabCommand(key({ key: "A", metaKey: true, shiftKey: true }))).toBe(
       "archive-session",

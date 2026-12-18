@@ -11,7 +11,7 @@
 > [!NOTE]
 > **Try the new [Monocode Native preview](https://github.com/hardbeat920/monocode/releases)**, our experimental Rust + GPUI app for macOS, Linux and Windows. Read the [preview details](#monocode-native-preview) before installing.
 
-Works with your subscriptions on Claude Code, Codex, Cursor, Grok Build, OpenCode, Antigravity, Pi, omp, fx, Hermes Agent, and Devin. If they’re installed and logged in, MonoCode can run them. Tabs are sessions. The composer is the input. MonoCode does not sell tokens.
+Works with your subscriptions on Claude Code, Codex, Cursor, Grok Build, OpenCode, Antigravity, Pi, omp, fx, Hermes Agent, Devin, and Gemini CLI. If they’re installed and logged in, MonoCode can run them. Tabs are sessions. The composer is the input. MonoCode does not sell tokens.
 
 ## Install
 
@@ -44,6 +44,7 @@ MonoCode is still early. If something breaks, [report a bug](https://github.com/
 - [Provider setup](docs/providers.md)
 - [Linux installation](docs/install.md)
 - [Agent access with /operator](docs/agent-access.md)
+- [External assistants over MCP](docs/external-assistants.md)
 - [Remote sessions, experimental](docs/remote-access.md)
 
 ## Build from source

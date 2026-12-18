@@ -51,6 +51,7 @@ import { discoverFxModels } from "../src/integrations/harness/providers/fx/fxCat
 import { discoverHermesModels } from "../src/integrations/harness/providers/hermes/hermesCatalog";
 import { discoverAntigravityModels } from "../src/integrations/harness/providers/antigravity/antigravityCatalog";
 import { discoverDevinModels } from "../src/integrations/harness/providers/devin/devinCatalog";
+import { discoverGeminiModels } from "../src/integrations/harness/providers/gemini/geminiCatalog";
 import { setHarnessModels, type AgentModel } from "../src/features/sessions/model/models";
 import {
   resolveAntigravityBinary,
@@ -59,6 +60,7 @@ import {
   resolveCursorBinary,
   resolveDevinBinary,
   resolveFxBinary,
+  resolveGeminiBinary,
   resolveGrokBinary,
   resolveHermesBinary,
   resolveOmpBinary,
@@ -81,6 +83,7 @@ const resolveBinary: Record<RemoteProvider, () => Promise<{ path: string }>> = {
   hermes: () => resolveHermesBinary(),
   antigravity: () => resolveAntigravityBinary(),
   devin: () => resolveDevinBinary(),
+  gemini: () => resolveGeminiBinary(),
 };
 // A 1 MiB text file can expand to 6 MiB when JSON escapes control characters.
 // Existing files.write sends both the original and replacement contents.
@@ -97,6 +100,7 @@ const discoverModels: Record<RemoteProvider, (cwd: string) => Promise<AgentModel
   hermes: discoverHermesModels,
   antigravity: discoverAntigravityModels,
   devin: discoverDevinModels,
+  gemini: discoverGeminiModels,
 };
 
 async function body(

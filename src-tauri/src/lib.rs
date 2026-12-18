@@ -28,6 +28,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod macos_background;
 mod mcp;
+pub mod mcp_server;
 mod menu;
 mod mobile_access;
 mod mobile_router;
@@ -339,6 +340,7 @@ pub fn run() {
             control::control_authorize_turn,
             control::control_turn_finished,
             control::app_cli_path,
+            control::external_access_configure,
             default_cwd,
             home_dir,
             notifications::notification_permission,
@@ -501,6 +503,7 @@ pub fn run() {
             harness::harness_resolve_grok,
             harness::harness_resolve_hermes,
             harness::harness_resolve_devin,
+            harness::harness_resolve_gemini,
             harness::harness_resolve_antigravity,
             harness::harness_free_port,
             harness::harness_spawn,
@@ -707,6 +710,7 @@ pub fn run() {
             window::request_quit(handle);
         }
         tauri::RunEvent::Exit => {
+            control::shutdown(handle);
             handle.state::<remote::RemoteConnections>().shutdown();
             reap_harness_children(handle);
         }

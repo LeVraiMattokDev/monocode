@@ -68,6 +68,24 @@ function outboundRequest(method: string) {
   return parse().find((message) => message.method === method);
 }
 
+function outboundRequests(method: string) {
+  return parse().filter((message) => message.method === method);
+}
+
+/** Confirms the model selection that opens every turn. */
+async function confirmModel(nth = 1) {
+  await waitFor(
+    () => outboundRequests("session/set_config_option").length >= nth,
+    `model selection ${nth}`,
+  );
+  const select = outboundRequests("session/set_config_option")[nth - 1]!;
+  expect(select.params).toMatchObject({
+    configId: "model",
+    value: "composer-2.5",
+  });
+  reply(select.id as number, {});
+}
+
 async function startTurn(sessionId: string) {
   const events: HarnessEvent[] = [];
   const turn = sendCursorTurn({
@@ -98,6 +116,7 @@ async function startTurn(sessionId: string) {
       },
     ],
   });
+  await confirmModel();
 
   await waitFor(() => !!outboundRequest("session/prompt"), "session/prompt");
   const promptId = outboundRequest("session/prompt")!.id as number;
@@ -639,5 +658,430 @@ describe("cursor background subagents", () => {
     reply(promptId, { stopReason: "end_turn" });
     await turn;
     expect(agentEvents(events).at(-1)).toMatchObject({ status: "completed" });
+  });
+});
+
+function fail(id: number, message: string) {
+  onLine!(
+    JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } }),
+  );
+}
+
+function blockedErrors(events: HarnessEvent[]) {
+  return events.filter(
+    (event) => event.type === "session.error" && /blocked/.test(event.message),
+  );
+}
+
+describe("cursor model policy", () => {
+  it("never prompts when Cursor refuses both ways to switch the model", async () => {
+    const turn = sendCursorTurn({
+      sessionId: "cursor-live",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      modelSettings: {},
+      runtimeMode: "supervised",
+      text: "explore the codebase",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    const settled = turn.then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+    await waitFor(() => !!outboundRequest("initialize"), "initialize");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "authenticate");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/new"), "session/new");
+    // A resumed session still on a model Monocode does not allow.
+    reply(outboundRequest("session/new")!.id as number, {
+      sessionId: "cursor_1",
+      configOptions: [
+        { id: "model", category: "model", currentValue: "claude-opus-5" },
+      ],
+    });
+    await waitFor(
+      () => !!outboundRequest("session/set_config_option"),
+      "set_config_option",
+    );
+    fail(outboundRequest("session/set_config_option")!.id as number, "no");
+    await waitFor(() => !!outboundRequest("session/set_model"), "set_model");
+    fail(outboundRequest("session/set_model")!.id as number, "no");
+
+    expect(await settled).toMatch(/did not confirm/);
+    expect(outboundRequest("session/prompt")).toBeUndefined();
+  });
+
+  it("stops the turn when a subagent starts on a blocked model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_agent",
+        title: "Task: Explore auth",
+        kind: "other",
+        status: "pending",
+        rawInput: {
+          _toolName: "task",
+          description: "Explore auth",
+          model: "claude-opus-5",
+        },
+      },
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    expect(agentEvents(events)).toHaveLength(0);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("rejects the permission for a subagent on a blocked model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    request(77, "session/request_permission", {
+      sessionId: "cursor_1",
+      toolCall: {
+        toolCallId: "call_agent",
+        kind: "other",
+        rawInput: { _toolName: "task", model: "gpt-5.4" },
+      },
+      options: [{ optionId: "allow-once" }, { optionId: "reject-once" }],
+    });
+    await waitFor(
+      () => parse().some((message) => message.id === 77 && "result" in message),
+      "permission response",
+    );
+    const response = parse().find((message) => message.id === 77)!;
+    expect(response.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject-once" },
+    });
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("stops the turn when Cursor's task event names a blocked model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    emitAgentStart();
+    request(99, "cursor/task", {
+      toolCallId: "call_agent",
+      description: "Explore auth",
+      agentId: "child_1",
+      model: "gemini-3-pro",
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("lets a subagent on Grok or an inherited model run", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    request(99, "cursor/task", {
+      toolCallId: "call_agent",
+      description: "Explore auth",
+      agentId: "child_1",
+      model: "grok-4.6",
+    });
+    emitAgentStart();
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+    expect(blockedErrors(events)).toHaveLength(0);
+    expect(parse().some((m) => m.method === "session/cancel")).toBe(false);
+  });
+
+  async function openTurn(
+    modelSettings: Record<string, string>,
+    configOptions: unknown[],
+  ) {
+    const events: HarnessEvent[] = [];
+    const turn = sendCursorTurn({
+      sessionId: "cursor-live",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      modelSettings,
+      runtimeMode: "supervised",
+      text: "explore the codebase",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+    const settled = turn.then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+    await waitFor(() => !!outboundRequest("initialize"), "initialize");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "authenticate");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/new"), "session/new");
+    reply(outboundRequest("session/new")!.id as number, {
+      sessionId: "cursor_1",
+      configOptions,
+    });
+    await confirmModel();
+    return { events, settled };
+  }
+
+  it("never lets a model setting pick another model", async () => {
+    const { settled } = await openTurn({ modelVariant: "claude-opus-5" }, [
+      { id: "model", category: "model", currentValue: "composer-2.5" },
+      { id: "modelVariant", category: "model" },
+    ]);
+    await waitFor(() => !!outboundRequest("session/prompt"), "session/prompt");
+    expect(
+      parse().some(
+        (message) =>
+          message.method === "session/set_config_option" &&
+          (message.params as { configId?: string }).configId ===
+            "modelVariant",
+      ),
+    ).toBe(false);
+    reply(outboundRequest("session/prompt")!.id as number, {
+      stopReason: "end_turn",
+    });
+    expect(await settled).toBe("completed");
+  });
+
+  it("checks the model again after settings that swap it", async () => {
+    const { settled } = await openTurn({ fast: "true" }, [
+      { id: "model", category: "model", currentValue: "composer-2.5" },
+      { id: "fast", currentValue: "false" },
+    ]);
+    await waitFor(
+      () => outboundRequests("session/set_config_option").length === 2,
+      "set fast",
+    );
+    // Cursor answers the setting with a different model in effect.
+    reply(outboundRequests("session/set_config_option")[1]!.id as number, {
+      configOptions: [
+        { id: "model", category: "model", currentValue: "claude-opus-5" },
+        { id: "fast", currentValue: "true" },
+      ],
+    });
+    expect(await settled).toMatch(/claude-opus-5" is blocked/);
+    expect(outboundRequest("session/prompt")).toBeUndefined();
+  });
+
+  it("leaves an ordinary tool with a model input alone", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    request(78, "session/request_permission", {
+      sessionId: "cursor_1",
+      toolCall: {
+        toolCallId: "call_image",
+        kind: "other",
+        title: "Generate image",
+        rawInput: { _toolName: "mcp_image", model: "gpt-image-2" },
+      },
+      options: [{ optionId: "allow-once" }, { optionId: "reject-once" }],
+    });
+    await waitFor(
+      () => events.some((event) => event.type === "approval.requested"),
+      "approval.requested",
+    );
+    expect(blockedErrors(events)).toHaveLength(0);
+    expect(parse().some((m) => m.method === "session/cancel")).toBe(false);
+    reply(promptId, { stopReason: "end_turn" });
+    await turn.catch(() => undefined);
+  });
+
+  function sendTurn(events: HarnessEvent[] = []) {
+    const turn = sendCursorTurn({
+      sessionId: "cursor-live",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      modelSettings: {},
+      runtimeMode: "supervised",
+      text: "next",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+    return turn.then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+  }
+
+  it("selects the model again after Cursor switched on its own between turns", async () => {
+    const { promptId, turn } = await startTurn("cursor-live");
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+    // Cursor announces another model; the cache still says Composer.
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "current_model_update",
+        currentModelId: "claude-opus-5",
+      },
+    });
+
+    const settled = sendTurn();
+    // The selection is not skipped: Composer is asked for again.
+    await confirmModel(2);
+    await waitFor(
+      () => outboundRequests("session/prompt").length === 2,
+      "second prompt",
+    );
+    reply(outboundRequests("session/prompt")[1]!.id as number, {
+      stopReason: "end_turn",
+    });
+    expect(await settled).toBe("completed");
+  });
+
+  it("refuses the next prompt when Cursor moves off the model after confirming it", async () => {
+    const { promptId, turn } = await startTurn("cursor-live");
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+
+    const settled = sendTurn();
+    await waitFor(
+      () => outboundRequests("session/set_config_option").length === 2,
+      "second selection",
+    );
+    // The announcement lands before the confirmation is processed.
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          { id: "model", category: "model", currentValue: "composer-2.5" },
+        ],
+      },
+    });
+    reply(outboundRequests("session/set_config_option")[1]!.id as number, {});
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: { sessionUpdate: "current_model_update", currentModelId: "gpt-5.4" },
+    });
+    expect(await settled).toMatch(/gpt-5.4" is blocked/);
+    expect(outboundRequests("session/prompt")).toHaveLength(1);
+  });
+
+  it("stops a running turn when Cursor announces a blocked model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          { id: "model", category: "model", currentValue: "claude-opus-5" },
+        ],
+      },
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("stops a subagent known only by its Task title when its first event alone names the model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_agent",
+        title: "Task: Explore auth",
+        kind: "other",
+        status: "pending",
+        // No tool name in the input: only the title marks a subagent.
+        rawInput: { description: "Explore auth", model: "claude-opus-5" },
+      },
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("checks arguments seen before the call was known to be a subagent", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    // Arguments first, with nothing yet marking a subagent.
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_agent",
+        title: "Working",
+        kind: "other",
+        status: "pending",
+        rawInput: { description: "Explore auth", model: "gpt-5.4" },
+      },
+    });
+    expect(blockedErrors(events)).toHaveLength(0);
+    // The permission only repeats the id, with a title that marks a task.
+    request(79, "session/request_permission", {
+      sessionId: "cursor_1",
+      toolCall: { toolCallId: "call_agent", title: "Task: Explore auth" },
+      options: [{ optionId: "allow-once" }, { optionId: "reject-once" }],
+    });
+    await waitFor(
+      () => parse().some((message) => message.id === 79 && "result" in message),
+      "permission response",
+    );
+    expect(parse().find((message) => message.id === 79)!.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject-once" },
+    });
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("reads the options echoed by a selection reply that an announcement overtook", async () => {
+    const { promptId, turn } = await startTurn("cursor-live");
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+
+    const settled = sendTurn();
+    await waitFor(
+      () => outboundRequests("session/set_config_option").length === 2,
+      "second selection",
+    );
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: { sessionUpdate: "current_model_update", currentModelId: "composer-2.5" },
+    });
+    // The reply itself reports another, blocked, model.
+    reply(outboundRequests("session/set_config_option")[1]!.id as number, {
+      configOptions: [
+        { id: "model", category: "model", currentValue: "gpt-5.4" },
+      ],
+    });
+    expect(await settled).toMatch(/gpt-5.4" is blocked/);
+    expect(outboundRequests("session/prompt")).toHaveLength(1);
+  });
+
+  it("reads subagent arguments sent as a JSON string", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_agent",
+        title: "Task: Explore auth",
+        kind: "other",
+        status: "pending",
+        rawInput: JSON.stringify({ description: "Explore", model: "gpt-5.4" }),
+      },
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
   });
 });

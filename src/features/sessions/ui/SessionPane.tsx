@@ -245,6 +245,7 @@ export type SessionPaneProps = {
     turn: Block[],
   ) => void;
   onHandoff?: (sessionId: string, target: ModelTarget, turn: Block[]) => void;
+  onRelayReview?: (sessionId: string, turn: Block[]) => void;
   onBtwSubmit?: (
     sessionId: string,
     turn: Block[],
@@ -367,6 +368,7 @@ const LocalSessionPane = memo(function LocalSessionPane({
   onOpenPlan,
   onBuildPlan,
   onSecondOpinion,
+  onRelayReview,
   onHandoff,
   onBtwSubmit,
   onBtwRetry,
@@ -1053,6 +1055,14 @@ const LocalSessionPane = memo(function LocalSessionPane({
                       onSecondOpinion
                         ? (target, turn) =>
                             onSecondOpinion(session.id, target, turn)
+                        : undefined
+                    }
+                    onRelayReview={
+                      !agent &&
+                      !session.inboxAsk &&
+                      !session.worktreeRemoved &&
+                      onRelayReview
+                        ? (turn) => onRelayReview(session.id, turn)
                         : undefined
                     }
                     onHandoff={

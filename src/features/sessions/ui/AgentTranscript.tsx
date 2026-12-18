@@ -17,6 +17,7 @@ import {
   Wrench,
   X,
 } from "../../../shared/ui/icons";
+import { RelayReviewButton } from "./RelayReviewButton";
 import {
   memo,
   startTransition,
@@ -265,6 +266,8 @@ type Props = {
   onBuildPlan?: (blockId: string, target?: PlanBuildTarget) => void;
   planBuildTargets?: boolean;
   onSecondOpinion?: (target: ModelTarget, turn: Block[]) => void;
+  /** Passes a finished turn through the other big providers in turn. */
+  onRelayReview?: (turn: Block[]) => void;
   onHandoff?: (target: ModelTarget, turn: Block[]) => void;
   onEditLastTurn?: () => void;
   editingLastTurn?: boolean;
@@ -331,6 +334,7 @@ function AgentTranscriptComponent({
   onBuildPlan,
   planBuildTargets = true,
   onSecondOpinion,
+  onRelayReview,
   onHandoff,
   onEditLastTurn,
   editingLastTurn = false,
@@ -1754,6 +1758,9 @@ function AgentTranscriptComponent({
                       ? (target) => onSecondOpinion(target, turn)
                       : undefined
                   }
+                  onRelayReview={
+                    onRelayReview ? () => onRelayReview(turn) : undefined
+                  }
                   onHandoff={
                     onHandoff ? (target) => onHandoff(target, turn) : undefined
                   }
@@ -1958,6 +1965,7 @@ function TurnDuration({
   fromHarness,
   fromModel,
   onSecondOpinion,
+  onRelayReview,
   onHandoff,
   revealOnHover = false,
 }: {
@@ -1977,6 +1985,7 @@ function TurnDuration({
   /** The turn's own model, so a same-harness second opinion can hide it. */
   fromModel?: string;
   onSecondOpinion?: (target: ModelTarget) => void;
+  onRelayReview?: () => void;
   onHandoff?: (target: ModelTarget) => void;
   /** Sit in the gap under the turn and show on hover, as a sent message's do. */
   revealOnHover?: boolean;
@@ -2029,6 +2038,9 @@ function TurnDuration({
             includeCurrent
             excludeFromModel
           />
+        ) : null}
+        {fromHarness && onRelayReview ? (
+          <RelayReviewButton from={fromHarness} onRelay={onRelayReview} />
         ) : null}
         <TurnMetricsBadge metrics={metrics} elapsedMs={elapsedMs} />
       </span>

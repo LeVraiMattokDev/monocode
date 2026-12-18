@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Gemini CLI is a new provider on macOS, Linux and Windows, locally and on remote hosts. MonoCode runs `gemini --acp` (falling back to `--experimental-acp` on older releases), lists the CLI's own models, maps access modes onto Gemini's approval modes, and reuses the login from running `gemini` once or `GEMINI_API_KEY`.
+
 ## [0.16.0] - 2026-10-19
 
 ### Added

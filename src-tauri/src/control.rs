@@ -38,7 +38,16 @@ struct Inner {
     workers: HashMap<String, String>,
     scratch: HashMap<String, PathBuf>,
     active: HashMap<String, ActiveTurn>,
+    /// External assistants reach the app through `monocode mcp` while the
+    /// user has it turned on; the window that enabled it runs their calls.
+    external: Option<ExternalGrant>,
 }
+struct ExternalGrant {
+    window: String,
+    token: String,
+}
+/// Session ID the app reports for calls from external assistants.
+pub const EXTERNAL_SOURCE: &str = "external";
 impl Inner {
     // Provider processes can stay alive between turns, so install the token
     // before their first spawn. request_grant still requires an opted-in turn.
@@ -100,6 +109,15 @@ impl Inner {
         ids
     }
     fn close_window(&mut self, label: &str) -> Vec<String> {
+        if self
+            .external
+            .as_ref()
+            .is_some_and(|grant| grant.window == label)
+        {
+            if let Some(grant) = self.external.take() {
+                crate::mcp_server::remove_access(&grant.token);
+            }
+        }
         let ids = self.window_sessions(label);
         self.grants.retain(|id, _| !ids.contains(id));
         self.app_grants.retain(|id, _| !ids.contains(id));
@@ -159,6 +177,19 @@ struct Event {
 }
 
 fn request_grant(host: &Inner, namespace: &str, token: &str) -> Result<Grant, String> {
+    if namespace == "external" {
+        return host
+            .external
+            .as_ref()
+            .filter(|grant| crate::mcp_server::same_token(&grant.token, token))
+            .map(|grant| Grant {
+                window: grant.window.clone(),
+                session: EXTERNAL_SOURCE.into(),
+                cwd: String::new(),
+                token: String::new(),
+            })
+            .ok_or_else(|| "External assistant access is off or was renewed. Turn it on in MonoCode Settings → MCP.".into());
+    }
     let grant = match namespace {
         "control" => host.grants.values().find(|grant| grant.token == token),
         "app" => host.app_grants.values().find(|grant| grant.token == token),
@@ -484,6 +515,77 @@ pub fn configure_child(app: &AppHandle, session_id: &str, cmd: &mut Command) {
             configure_worker_scratch(cmd, scratch);
         }
     };
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalAccess {
+    command: String,
+    args: Vec<String>,
+    access_file: String,
+}
+
+/// Turns MCP access for external assistants on or off. Turning it on issues
+/// a token for this launch; a copied access file stops working once access is
+/// off or the app quits.
+#[tauri::command]
+pub fn external_access_configure(
+    window: WebviewWindow,
+    host: State<'_, ControlHost>,
+    enabled: bool,
+) -> Result<Option<ExternalAccess>, String> {
+    let mut inner = host
+        .inner
+        .lock()
+        .map_err(|_| "Control service unavailable")?;
+    let info = |path: std::path::PathBuf| -> Result<Option<ExternalAccess>, String> {
+        Ok(Some(ExternalAccess {
+            command: app_cli_path()?,
+            args: vec!["mcp".into()],
+            access_file: path.to_string_lossy().into_owned(),
+        }))
+    };
+    // Already on: keep the token, so assistants connected now keep working,
+    // and restore the access file in case another build replaced it.
+    if let (true, Some(grant)) = (enabled, inner.external.as_ref()) {
+        return info(crate::mcp_server::write_access(
+            &crate::mcp_server::Access {
+                endpoint: host.endpoint.clone(),
+                token: grant.token.clone(),
+            },
+        )?);
+    }
+    if let Some(grant) = inner.external.take() {
+        crate::mcp_server::remove_access(&grant.token);
+    }
+    if !enabled {
+        return Ok(None);
+    }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let path = crate::mcp_server::write_access(&crate::mcp_server::Access {
+        endpoint: host.endpoint.clone(),
+        token: token.clone(),
+    })?;
+    inner.external = Some(ExternalGrant {
+        window: window.label().to_string(),
+        token,
+    });
+    info(path)
+}
+
+/// Removes the access file when the app quits.
+pub fn shutdown(app: &AppHandle) {
+    if let Some(host) = app.try_state::<ControlHost>() {
+        if let Ok(mut inner) = host.inner.lock() {
+            if let Some(grant) = inner.external.take() {
+                crate::mcp_server::remove_access(&grant.token);
+            }
+        }
+    }
 }
 
 #[tauri::command]

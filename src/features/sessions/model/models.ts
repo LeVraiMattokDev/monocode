@@ -1,4 +1,5 @@
 import type { HarnessId } from "./session";
+import { filterCursorModels, isCursorModelAllowed } from "./modelPolicy";
 import { HARNESSES } from "./session";
 import { loadProjectProviderSettings } from "./projectProviders";
 import {
@@ -92,18 +93,6 @@ export const MODELS: AgentModel[] = [
     harness: "cursor",
     name: "Composer 2.5",
     nativeId: "composer-2.5",
-  },
-  {
-    id: "cursor:gpt-5.4",
-    harness: "cursor",
-    name: "GPT-5.4",
-    nativeId: "gpt-5.4",
-  },
-  {
-    id: "cursor:claude-sonnet-4-6",
-    harness: "cursor",
-    name: "Sonnet 4.6",
-    nativeId: "claude-sonnet-4-6",
   },
   {
     id: "cursor:grok-4.6",
@@ -206,6 +195,14 @@ export const MODELS: AgentModel[] = [
     name: "Adaptive",
     nativeId: "adaptive",
   },
+  {
+    // Gemini CLI resolves `auto` itself, so the fallback never names a model
+    // the installed version or the user's account cannot run.
+    id: "gemini:auto",
+    harness: "gemini",
+    name: "Auto",
+    nativeId: "auto",
+  },
 ];
 
 export const DEFAULT_MODEL_ID: Record<HarnessId, string> = {
@@ -220,6 +217,7 @@ export const DEFAULT_MODEL_ID: Record<HarnessId, string> = {
   hermes: "hermes:default",
   antigravity: "antigravity:gemini-3.8-flash-high",
   devin: "devin:adaptive",
+  gemini: "gemini:auto",
 };
 
 const FAVORITES_KEY = "monocode.favoriteModels";
@@ -250,6 +248,7 @@ const HARNESS_ORDER: HarnessId[] = [
   "hermes",
   "antigravity",
   "devin",
+  "gemini",
 ];
 
 const EMPTY_MODELS: AgentModel[] = [];
@@ -279,6 +278,7 @@ export function getModelSnapshot(): number {
 }
 
 export function setHarnessModels(harness: HarnessId, models: AgentModel[]) {
+  if (harness === "cursor") models = filterCursorModels(models);
   if (models.length === 0) return;
   overlays = { ...overlays, [harness]: models };
   overlayDefaults = {
@@ -359,6 +359,23 @@ function lookupModel(id: string): AgentModel | undefined {
 }
 
 export function resolveModel(harness: HarnessId, id?: string): AgentModel {
+  const resolved = resolveCatalogModel(harness, id);
+  if (
+    harness !== "cursor" ||
+    isCursorModelAllowed(resolved.nativeId ?? resolved.id)
+  )
+    return resolved;
+  // A saved Claude, GPT or Gemini choice falls back to Cursor's default.
+  return (
+    modelsFor("cursor").find(
+      (model) => model.id === defaultModelId("cursor"),
+    ) ??
+    modelsFor("cursor")[0] ??
+    bundledById.get(DEFAULT_MODEL_ID.cursor)!
+  );
+}
+
+function resolveCatalogModel(harness: HarnessId, id?: string): AgentModel {
   const available = modelsFor(harness);
   if (id) {
     const exact = findModel(id);
@@ -997,9 +1014,7 @@ function pickDefaultId(harness: HarnessId, models: AgentModel[]): string {
   if (harness === "cursor") {
     return (
       models.find((model) => model.nativeId === "composer-2.5")?.id ??
-      models.find(
-        (model) => model.nativeId === "default" || model.nativeId === "auto",
-      )?.id ??
+      models.find((model) => /composer/.test(model.nativeId ?? model.id))?.id ??
       models[0]?.id ??
       DEFAULT_MODEL_ID.cursor
     );

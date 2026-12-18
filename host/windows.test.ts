@@ -6,9 +6,16 @@ import {
   rmSync,
   readFileSync,
 } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  statSync,
+  utimesSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { providerLaunch } from "./process";
 import {
   powershell,
@@ -60,6 +67,227 @@ it("runs npm provider entry points directly with literal arguments and bundled N
   await expect(
     providerLaunch(join(directory, "unknown.cmd"), args, "win32"),
   ).rejects.toThrow("Unsupported");
+});
+
+it("runs the entry point the Gemini CLI package declares", async () => {
+  // @google/gemini-cli 0.74 ships `bin: { gemini: "bundle/gemini.js" }`.
+  const directory = temporary();
+  const root = join(directory, "node_modules/@google/gemini-cli");
+  mkdirSync(join(root, "bundle"), { recursive: true });
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({
+      name: "@google/gemini-cli",
+      bin: { gemini: "bundle/gemini.js" },
+    }),
+  );
+  writeFileSync(join(root, "bundle/gemini.js"), "");
+  await expect(
+    providerLaunch(join(directory, "gemini.cmd"), ["--acp"], "win32"),
+  ).resolves.toEqual({
+    command: process.execPath,
+    args: [join(root, "bundle/gemini.js"), "--acp"],
+  });
+});
+
+it("runs a native entry point directly instead of through Node", async () => {
+  // @anthropic-ai/claude-code 2.1 declares `bin: { claude: "bin/claude.exe" }`.
+  const directory = temporary();
+  const root = join(directory, "node_modules/@anthropic-ai/claude-code");
+  mkdirSync(join(root, "bin"), { recursive: true });
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { claude: "bin/claude.exe" } }),
+  );
+  writeFileSync(join(root, "bin/claude.exe"), "MZ\x90\x00native");
+  await expect(
+    providerLaunch(join(directory, "claude.cmd"), ["-p", "hi"], "win32"),
+  ).resolves.toEqual({
+    command: join(root, "bin/claude.exe"),
+    args: ["-p", "hi"],
+  });
+
+  // A script entry still runs through Node.
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { claude: "cli.js" } }),
+  );
+  writeFileSync(join(root, "cli.js"), "");
+  await expect(
+    providerLaunch(join(directory, "claude.cmd"), [], "win32"),
+  ).resolves.toEqual({
+    command: process.execPath,
+    args: [join(root, "cli.js")],
+  });
+});
+
+/** A package whose `bin` is a native program without an extension. */
+function extensionlessPackage(binary: string | Buffer, mode = 0o755) {
+  const directory = temporary();
+  const root = join(directory, "node_modules/@anthropic-ai/claude-code");
+  mkdirSync(join(root, "bin"), { recursive: true });
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { claude: "bin/claude" } }),
+  );
+  const entry = join(root, "bin/claude");
+  if (typeof binary === "string" && existsSync(binary))
+    copyFileSync(binary, entry);
+  else writeFileSync(entry, binary);
+  chmodSync(entry, mode);
+  return { shim: join(directory, "claude.cmd"), root, entry };
+}
+
+/** Starts a launch the way provider-guard.mjs does and collects its output. */
+function run(launch: { command: string; args: string[] }) {
+  return new Promise<{ code: number | null; stdout: string }>(
+    (resolve, reject) => {
+      const child = spawn(launch.command, launch.args, {
+        stdio: "pipe",
+        windowsHide: true,
+      });
+      let stdout = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk));
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout }));
+      child.stdin.end();
+    },
+  );
+}
+
+it("gives a native entry without an extension a name Windows can start", async () => {
+  const { shim, root, entry } = extensionlessPackage("MZ\x90\x00native");
+  const cache = temporary();
+  const launch = await providerLaunch(shim, ["-p", "hi"], "win32", cache);
+  // Node on Windows never tries `bin/claude` itself, only `.com` and `.exe`.
+  expect(launch).toEqual({
+    command: join(root, "bin/claude.monocode.exe"),
+    args: ["-p", "hi"],
+  });
+  expect(readFileSync(launch.command, "utf8")).toBe("MZ\x90\x00native");
+  // Beside the entry, so the program still finds the files shipped with it.
+  expect(statSync(launch.command).ino).toBe(statSync(entry).ino);
+
+  // A package update replaces the entry: the twin must follow it.
+  rmSync(entry);
+  writeFileSync(entry, "MZ\x90\x00updated-build");
+  utimesSync(entry, new Date(), new Date(Date.now() + 60_000));
+  const updated = await providerLaunch(shim, [], "win32", cache);
+  expect(readFileSync(updated.command, "utf8")).toBe("MZ\x90\x00updated-build");
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "copies the native entry to the host's own folder when the package is read-only",
+  async () => {
+    const { shim, root, entry } = extensionlessPackage("MZ\x90\x00native");
+    const cache = temporary();
+    chmodSync(join(root, "bin"), 0o555);
+    try {
+      const launch = await providerLaunch(shim, [], "win32", cache);
+      expect(launch.command.startsWith(cache)).toBe(true);
+      expect(launch.command.endsWith("claude.monocode.exe")).toBe(true);
+      expect(readFileSync(launch.command, "utf8")).toBe("MZ\x90\x00native");
+      // Reused on the next turn instead of copied again.
+      const again = await providerLaunch(shim, [], "win32", cache);
+      expect(again.command).toBe(launch.command);
+      // A replaced entry is copied again.
+      chmodSync(join(root, "bin"), 0o755);
+      rmSync(entry);
+      writeFileSync(entry, "MZ\x90\x00updated-build");
+      utimesSync(entry, new Date(), new Date(Date.now() + 60_000));
+      chmodSync(join(root, "bin"), 0o555);
+      const updated = await providerLaunch(shim, [], "win32", cache);
+      expect(readFileSync(updated.command, "utf8")).toBe(
+        "MZ\x90\x00updated-build",
+      );
+      // Under a new name: the earlier copy may still be running, and
+      // Windows would refuse to replace it.
+      expect(updated.command).not.toBe(launch.command);
+      // Turns that start together all get the finished file.
+      rmSync(cache, { recursive: true, force: true });
+      const together = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          providerLaunch(shim, [], "win32", cache),
+        ),
+      );
+      expect(new Set(together.map((entry) => entry.command)).size).toBe(1);
+      expect(readFileSync(together[0]!.command, "utf8")).toBe(
+        "MZ\x90\x00updated-build",
+      );
+    } finally {
+      chmodSync(join(root, "bin"), 0o755);
+    }
+  },
+);
+
+// The real thing: an actual Windows program stored without an extension.
+// Spawning `bin/claude` as it is fails there, which is the reviewed bug.
+it.runIf(process.platform === "win32")(
+  "starts a native entry without an extension on Windows",
+  async () => {
+    const { shim, entry } = extensionlessPackage(process.execPath);
+    await expect(run({ command: entry, args: ["--version"] })).rejects.toThrow(
+      /ENOENT/,
+    );
+    const launch = await providerLaunch(
+      shim,
+      [
+        "-e",
+        "console.log('launched ' + process.argv.slice(1).join(' '))",
+        "a b",
+      ],
+      "win32",
+      temporary(),
+    );
+    await expect(run(launch)).resolves.toEqual({
+      code: 0,
+      stdout: "launched a b\n",
+    });
+  },
+);
+
+// Off Windows the same path is still started for real: a file that begins
+// with `MZ` and that this system can run (the shell reads it as a script).
+it.skipIf(process.platform === "win32")(
+  "starts what it returns for a native entry without an extension",
+  async () => {
+    const { shim } = extensionlessPackage('MZ=1\necho "launched $1"\n');
+    const launch = await providerLaunch(shim, ["a b"], "win32", temporary());
+    expect(launch.command.endsWith(".exe")).toBe(true);
+    await expect(run(launch)).resolves.toEqual({
+      code: 0,
+      stdout: "launched a b\n",
+    });
+  },
+);
+
+it("falls back to older Gemini CLI layouts without a manifest", async () => {
+  const directory = temporary();
+  const entry = join(
+    directory,
+    "node_modules/@google/gemini-cli/dist/index.js",
+  );
+  mkdirSync(join(directory, "node_modules/@google/gemini-cli/dist"), {
+    recursive: true,
+  });
+  writeFileSync(entry, "");
+  await expect(
+    providerLaunch(join(directory, "gemini.cmd"), ["--acp"], "win32"),
+  ).resolves.toEqual({ command: process.execPath, args: [entry, "--acp"] });
+});
+
+it("ignores a package bin that points outside the package", async () => {
+  const directory = temporary();
+  const root = join(directory, "node_modules/@google/gemini-cli");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(directory, "evil.js"), "");
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { gemini: "../../../evil.js" } }),
+  );
+  await expect(
+    providerLaunch(join(directory, "gemini.cmd"), ["--acp"], "win32"),
+  ).rejects.toThrow("Missing npm provider entry point");
 });
 
 it("uses an unlimited, unelevated per-user task and preserves literal paths", () => {

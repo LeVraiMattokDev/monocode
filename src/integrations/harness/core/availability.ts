@@ -7,6 +7,7 @@ import {
   resolveCursorBinary,
   resolveDevinBinary,
   resolveFxBinary,
+  resolveGeminiBinary,
   resolveGrokBinary,
   resolveHermesBinary,
   resolveOmpBinary,
@@ -58,6 +59,10 @@ const CLI: Record<HarnessId, { name: string; install?: string }> = {
     install: IS_WIN
       ? "irm https://static.devin.ai/cli/setup.ps1 | iex"
       : "curl -fsSL https://cli.devin.ai/install.sh | bash",
+  },
+  gemini: {
+    name: "Gemini CLI",
+    install: "npm install -g @google/gemini-cli",
   },
 };
 
@@ -171,6 +176,14 @@ export function probeHarnessAvailability(
       if (id === "devin") {
         try {
           await resolveDevinBinary();
+          return [id, true] as const;
+        } catch {
+          return [id, false] as const;
+        }
+      }
+      if (id === "gemini") {
+        try {
+          await resolveGeminiBinary();
           return [id, true] as const;
         } catch {
           return [id, false] as const;

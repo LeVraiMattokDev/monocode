@@ -188,6 +188,12 @@ export const SETTINGS_INDEX: SettingsEntry[] = [
     keywords: "ssh remote connect host server environment",
   },
   {
+    id: "external-assistants",
+    section: "mcp",
+    label: "External assistants",
+    keywords: "mcp server assistant bloup api threads remote control automation",
+  },
+  {
     id: "mcp-servers",
     section: "mcp",
     label: "MCP servers",
@@ -445,7 +451,7 @@ export const SETTINGS_INDEX: SettingsEntry[] = [
     section: "providers",
     label: "Agent CLIs",
     keywords:
-      "codex opencode cursor grok pi omp fx hermes antigravity devin binary path",
+      "codex opencode cursor grok pi omp fx hermes antigravity devin gemini binary path",
   },
   {
     id: "provider-accounts",

@@ -372,6 +372,9 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
             }
         }
     }
+    if kind == Kind::Cursor {
+        models.retain(|m| cursor_model_allowed(&m.id));
+    }
     if models.is_empty() {
         return Err(format!("{} returned an empty model catalog", kind.label()));
     }
@@ -391,6 +394,21 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
             .push((kind, account.clone(), models.clone(), Instant::now()));
     }
     Ok(models)
+}
+
+/// Cursor bills Claude, GPT and Gemini at API prices on top of the plan, so
+/// only its Composer and Grok models are offered.
+pub fn cursor_model_allowed(id: &str) -> bool {
+    let slug = id.trim().to_ascii_lowercase();
+    let slug = slug.split('[').next().unwrap_or_default();
+    ["composer", "grok"].iter().any(|family| {
+        slug.match_indices(family).any(|(at, _)| {
+            let before = slug[..at].chars().next_back();
+            let after = slug[at + family.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphabetic())
+                && !after.is_some_and(|c| c.is_ascii_alphabetic())
+        })
+    })
 }
 
 fn model(id: &str, name: &str) -> Model {
@@ -961,6 +979,28 @@ mod tests {
         assert!(rows[1].efforts.is_empty());
         assert!(rows.iter().all(|m| m.fast));
     }
+    #[test]
+    fn cursor_catalog_keeps_only_composer_and_grok() {
+        for id in [
+            "composer-2.5",
+            "grok-4.6",
+            "cursor-grok-code",
+            "composer-2[fast=true]",
+        ] {
+            assert!(super::cursor_model_allowed(id), "{id}");
+        }
+        for id in [
+            "gpt-5.4",
+            "claude-sonnet-4-6",
+            "gemini-3-pro",
+            "auto",
+            "groking",
+            "",
+        ] {
+            assert!(!super::cursor_model_allowed(id), "{id}");
+        }
+    }
+
     #[test]
     fn parameterized_cursor_catalog_keeps_thinking_and_context_controls() {
         let rows = acp_models(

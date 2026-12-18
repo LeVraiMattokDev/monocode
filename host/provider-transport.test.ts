@@ -158,6 +158,7 @@ describe("existing providers over headless process I/O", () => {
       hermes: binary,
       antigravity: binary,
       devin: binary,
+      gemini: binary,
     });
     configureChildBackend(backend);
     release = await acquireHarnessBridge();
@@ -262,7 +263,45 @@ describe("existing providers over headless process I/O", () => {
     },
   );
 
-  it.each(["cursor", "grok", "fx", "hermes", "antigravity", "devin"] as const)(
+  it.each(["cursor:default", "cursor:claude-opus-5", "cursor:gpt-5.4"])(
+    "refuses to run %s over the headless ACP transport",
+    async (model) => {
+      const project = await engine.openProject(directory);
+      const { sessionId } = engine.command({
+        type: "create",
+        commandId: `create-${model}`,
+        projectId: project.id,
+        harness: "cursor",
+        model,
+        runtimeMode: "supervised",
+      });
+      engine.command({
+        type: "send",
+        commandId: `send-${model}`,
+        sessionId,
+        text: "hello",
+      });
+      await vi.waitFor(
+        () => expect(store.session(sessionId).status).toBe("idle"),
+        { timeout: 4_000 },
+      );
+      const state = store.session(sessionId).session;
+      expect(JSON.stringify(state.blocks)).toContain("is blocked");
+      expect(JSON.stringify(state.blocks)).not.toContain(
+        "Headless ACP completed",
+      );
+    },
+  );
+
+  it.each([
+    "cursor",
+    "grok",
+    "fx",
+    "hermes",
+    "antigravity",
+    "devin",
+    "gemini",
+  ] as const)(
     "completes a %s turn over the headless ACP transport",
     async (harness) => {
       const project = await engine.openProject(directory);
@@ -271,7 +310,9 @@ describe("existing providers over headless process I/O", () => {
         commandId: `create-${harness}`,
         projectId: project.id,
         harness,
-        model: `${harness}:default`,
+        // Cursor only runs Composer and Grok; its refusal has its own test.
+        model:
+          harness === "cursor" ? "cursor:composer-2.5" : `${harness}:default`,
         runtimeMode: "supervised",
       });
       engine.command({

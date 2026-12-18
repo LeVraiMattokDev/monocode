@@ -82,6 +82,9 @@ export type AppSessionListing = {
   harness: HarnessId;
   model: string;
   busy: boolean;
+  /** working: a turn is running; needs-input: waiting on an approval or a
+   * question; idle: ready for a follow-up. */
+  status?: "working" | "needs-input" | "idle";
   hasDraft: boolean;
   archived: boolean;
 };

@@ -1,4 +1,11 @@
 import { TurnNotReadyError } from "../../core/types";
+import {
+  CURSOR_SUBAGENT_POLICY,
+  cursorModelRefusal,
+  cursorModelSwitchRefusal,
+  isCursorModelAllowed,
+  isCursorSubagentModelAllowed,
+} from "../../../../features/sessions/model/modelPolicy";
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { AcpSubagents } from "../../core/acpSubagents";
 import type { RuntimeMode } from "../../../../features/sessions/model/session";
@@ -99,6 +106,26 @@ type Live = {
   subagentRefresh?: Promise<void>;
   promptActive: boolean;
   turns: Promise<void>;
+  /** Monocode thread id, used to stop a turn that breaks the model policy. */
+  threadId: string;
+  /** The model policy was sent ahead of a prompt in this ACP session. */
+  policySent: boolean;
+  /** Set once this turn was stopped for a blocked model. */
+  subagentRefused: boolean;
+  /**
+   * The latest model this session is known to run: reported when it opened,
+   * confirmed by a switch, or announced by Cursor since.
+   */
+  currentModel?: string;
+  /**
+   * Counts model announcements from Cursor. A reply read after a newer
+   * announcement must not overwrite it.
+   */
+  modelAnnouncements: number;
+  /** `model` inputs seen per tool call; events may arrive in any order. */
+  toolModels: Map<string, string>;
+  /** Tool calls known to be subagents. */
+  subagentCalls: Set<string>;
 };
 
 type Resume = {
@@ -133,6 +160,7 @@ export async function sendCursorTurn(input: SendTurnInput): Promise<void> {
     .catch(() => undefined)
     .then(async () => {
       live.cancelled = false;
+      live.subagentRefused = false;
       live.muteUpdates = false;
       scheduleCursorToolEnrichment(live, 0);
       try {
@@ -276,7 +304,10 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
   handlers.onNotification = (method, params) => {
     if (muteGate.current) return;
     const live = liveRef.current;
-    if (!live || live.muteUpdates) return;
+    if (!live) return;
+    // A model switch counts even when the turn's output is muted.
+    noteCursorModelUpdate(live, method, params);
+    if (live.muteUpdates) return;
     handleNotification(live, method, params);
   };
   handlers.onRequest = (id, method, params) => {
@@ -380,6 +411,13 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
       subagentFinalPolls: 0,
       promptActive: false,
       turns: Promise.resolve(),
+      threadId: input.sessionId,
+      policySent: false,
+      subagentRefused: false,
+      currentModel: reportedModel(setup),
+      modelAnnouncements: 0,
+      toolModels: new Map(),
+      subagentCalls: new Set(),
     };
     liveRef.current = live;
     liveByThread.set(input.sessionId, live);
@@ -405,34 +443,68 @@ async function applyModelSelection(
   input: SendTurnInput,
 ): Promise<void> {
   const base = nativeModelId(input.model);
+  if (!isCursorModelAllowed(base)) throw new Error(cursorModelRefusal(base));
   const settings = input.modelSettings ?? {};
 
+  // Never send a prompt unless Cursor confirmed the model: a refused switch
+  // would leave a resumed session on whatever model it ran last.
+  // The model is selected again on every turn, whatever the cache says:
+  // Cursor may have switched on its own since the last turn.
+  let switched = false;
   try {
-    await setConfigOption(live, live.modelConfigId, base);
+    await setConfigOption(live, live.modelConfigId, base, true);
+    switched = true;
   } catch {
-    await live.acp
-      .request("session/set_model", {
+    try {
+      const announced = live.modelAnnouncements;
+      await live.acp.request("session/set_model", {
         sessionId: live.acpSessionId,
         modelId: base,
-      })
-      .catch(() => undefined);
+      });
+      if (live.modelAnnouncements === announced) {
+        rememberConfigValue(live, live.modelConfigId, base);
+        live.currentModel = base;
+      }
+      switched = true;
+    } catch {
+      switched = false;
+    }
   }
+  if (!switched) throw new Error(cursorModelSwitchRefusal(base));
 
   for (const [settingId, value] of Object.entries(settings)) {
     const configId = resolveSettingConfigId(live.configOptions, settingId);
-    if (!configId) continue;
+    // Settings tune the chosen model; they never pick another one.
+    if (!configId || isModelConfig(live, configId)) continue;
     await setConfigOption(live, configId, value).catch(() => undefined);
   }
+
+  // Check what Cursor will actually run, after every setting and any switch
+  // it announced meanwhile. An unknown model is never prompted.
+  const effective = live.currentModel;
+  if (!effective) throw new Error(cursorModelSwitchRefusal(base));
+  if (!isCursorModelAllowed(effective)) {
+    throw new Error(cursorModelRefusal(effective));
+  }
+}
+
+function isModelConfig(live: Live, configId: string): boolean {
+  if (configId === live.modelConfigId) return true;
+  const option = live.configOptions.find((entry) => entry.id === configId);
+  return option?.category === "model";
 }
 
 async function setConfigOption(
   live: Live,
   configId: string,
   value: string | boolean,
+  force = false,
 ): Promise<void> {
   const current = live.configOptions.find((option) => option.id === configId);
-  if (current && String(current.currentValue ?? "") === String(value)) return;
+  if (!force && current && String(current.currentValue ?? "") === String(value))
+    return;
 
+  const announced = live.modelAnnouncements;
   const result = await live.acp.request<SessionSetupResult>(
     "session/set_config_option",
     {
@@ -441,17 +513,109 @@ async function setConfigOption(
       value,
     },
   );
+  // Cursor announced a model while this was in flight: that is newer than
+  // the value asked for, so only what the reply itself reports still counts.
+  const overtaken = live.modelAnnouncements !== announced;
+  const isModel = configId === live.modelConfigId;
+  if (isModel && !overtaken) live.currentModel = String(value);
   if (result?.configOptions) {
     live.configOptions = readConfigOptions(result.configOptions);
     live.modelConfigId = extractModelConfigId(result) || live.modelConfigId;
+    // What Cursor echoes back is newer than what was asked.
+    live.currentModel =
+      currentConfigValue(live, live.modelConfigId) || live.currentModel;
+  } else if (!overtaken) {
+    rememberConfigValue(live, configId, value);
   }
+}
+
+/** The model a session says it runs when it opens. */
+function reportedModel(setup: unknown): string | undefined {
+  const rec = asRecord(setup);
+  const options = readConfigOptions(rec?.configOptions);
+  const option = options.find(
+    (entry) => entry.category === "model" || entry.id === "model",
+  );
+  const models = asRecord(rec?.models);
+  const value =
+    option?.currentValue ?? models?.currentModelId ?? models?.current_model_id;
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/**
+ * Takes in a model Cursor announced on its own (`current_model_update` or a
+ * config option update), so that the next prompt is checked against it, and
+ * stops a running turn that moved to a blocked model.
+ */
+function noteCursorModelUpdate(
+  live: Live,
+  method: string,
+  params: unknown,
+): void {
+  if (method !== "session/update") return;
+  const rec = asRecord(params);
+  const update = asRecord(rec?.update) ?? rec;
+  if (!update) return;
+  const kind = String(
+    update.sessionUpdate ?? update.session_update ?? update.type ?? "",
+  );
+  let model: string | undefined;
+  if (kind === "current_model_update") {
+    model =
+      stringField(update, "currentModelId") ??
+      stringField(update, "current_model_id") ??
+      stringField(update, "modelId");
+    if (model) rememberConfigValue(live, live.modelConfigId, model);
+  } else if (
+    kind === "config_option_update" ||
+    kind === "config_options_update"
+  ) {
+    if (!Array.isArray(update.configOptions)) return;
+    live.configOptions = readConfigOptions(update.configOptions);
+    live.modelConfigId =
+      extractModelConfigId({ configOptions: update.configOptions }) ||
+      live.modelConfigId;
+    model = currentConfigValue(live, live.modelConfigId);
+  }
+  if (!model) return;
+  live.modelAnnouncements += 1;
+  live.currentModel = model;
+  if (live.promptActive) refuseCursorModel(live, model);
+}
+
+function currentConfigValue(live: Live, configId: string): string | undefined {
+  const value = live.configOptions.find(
+    (option) => option.id === configId,
+  )?.currentValue;
+  return value === undefined ? undefined : String(value);
+}
+
+/** Records a value Cursor accepted without echoing its options back. */
+function rememberConfigValue(
+  live: Live,
+  configId: string,
+  value: string | boolean,
+): void {
+  const index = live.configOptions.findIndex(
+    (option) => option.id === configId,
+  );
+  if (index < 0) return;
+  live.configOptions = live.configOptions.map((option, at) =>
+    at === index ? { ...option, currentValue: value } : option,
+  );
 }
 
 async function prompt(live: Live, input: SendTurnInput): Promise<void> {
   try {
     const blocks = promptBlocks(input.text, input.attachments);
     if (blocks.length === 0) return;
+    if (!live.policySent) {
+      blocks.unshift({ type: "text", text: CURSOR_SUBAGENT_POLICY });
+      live.policySent = true;
+    }
     live.agentTools.clear();
+    live.subagentCalls.clear();
+    live.toolModels.clear();
     retireCursorSubagentPolling(live);
     live.subagentRuns.clear();
     live.subagentRevisions = {};
@@ -569,6 +733,8 @@ function handleCursorTask(live: Live, params: unknown): void {
   const background =
     live.backgroundAgentTools.has(callId) ||
     (!!agentId && durationMs === undefined);
+  if (refuseCursorSubagentModel(live, noteCursorTool(live, callId, true, task)))
+    return;
   const title = cursorAgentTitle(task, undefined, live.agentTools.get(callId));
   live.agentTools.set(callId, title);
   if (background) live.backgroundAgentTools.add(callId);
@@ -718,6 +884,30 @@ async function handlePermission(live: Live, id: number, params: unknown) {
     .map((item) => asRecord(item)?.optionId)
     .filter((value): value is string => typeof value === "string");
 
+  // Refuse a subagent on a blocked model before Cursor launches it. Only a
+  // real subagent request counts: an ordinary tool may take a `model` input.
+  if (
+    refuseCursorSubagentModel(
+      live,
+      noteCursorTool(
+        live,
+        callId,
+        isAgentTool(kind, toolLabel(tool, subject ?? tool)),
+        tool.rawInput ?? tool.raw_input ?? tool.input ?? subject?.rawInput,
+      ),
+    )
+  ) {
+    const optionId = pickOption(optionIds, [
+      "reject-once",
+      "reject_once",
+      "reject-always",
+    ]);
+    await live.acp.respond(id, {
+      outcome: { outcome: "selected", optionId: optionId ?? "reject-once" },
+    });
+    return;
+  }
+
   if (live.planning) {
     const normalized = (preview?.kind ?? kind ?? "").toLowerCase();
     const readOnly = normalized === "read" || normalized === "search";
@@ -839,6 +1029,14 @@ function handleSessionUpdate(live: Live, params: unknown) {
       live.taskListTools.has(callId) ||
       isCursorTaskListInput(rawInput, rawTitle);
     if (taskList) live.taskListTools.add(callId);
+    if (
+      refuseCursorSubagentModel(
+        live,
+        // `agent` is what the row shows: kind, "Task: ..." title or input.
+        noteCursorTool(live, callId, agent, rawInput),
+      )
+    )
+      return;
     const toolKind = agent ? "agent" : taskList ? "tasks" : reportedKind;
     const detail = toolDetail(update, tool);
     const preview = extractToolPreview(update, tool);
@@ -982,6 +1180,68 @@ function scheduleCursorSubagents(live: Live, delay: number): void {
   }, delay);
 }
 
+/**
+ * Records what one event says about a tool call and returns the model to
+ * check when the call is a subagent. Only Cursor's agent tool counts; a
+ * `model` input on any other tool (an MCP tool, say) is that tool's own
+ * parameter. The arguments and the subagent marker may come in different
+ * events, in either order, so both are remembered per call.
+ */
+function noteCursorTool(
+  live: Live,
+  callId: string | undefined,
+  agent: boolean,
+  rawInput: unknown,
+): string | undefined {
+  const input = asRecord(parsedToolInput(rawInput));
+  const model = input ? stringField(input, "model") : undefined;
+  const subagent = agent || (!!input && isCursorAgentInput(input));
+  if (!callId) return subagent ? model : undefined;
+  if (subagent || live.agentTools.has(callId)) live.subagentCalls.add(callId);
+  if (model) live.toolModels.set(callId, model);
+  return live.subagentCalls.has(callId)
+    ? live.toolModels.get(callId)
+    : undefined;
+}
+
+/** Tool arguments, which some Cursor builds send as a JSON string. */
+function parsedToolInput(rawInput: unknown): unknown {
+  if (typeof rawInput !== "string" || !rawInput.trim().startsWith("{"))
+    return rawInput;
+  try {
+    return JSON.parse(rawInput);
+  } catch {
+    return rawInput;
+  }
+}
+
+/**
+ * Stops the turn when a Cursor subagent asks for a model outside Composer and
+ * Grok. Returns true when the model is refused.
+ */
+function refuseCursorSubagentModel(
+  live: Live,
+  model: string | null | undefined,
+): boolean {
+  if (isCursorSubagentModelAllowed(model)) return false;
+  stopForBlockedModel(live, model ?? "");
+  return true;
+}
+
+/** Stops the turn when the session itself moved to a blocked model. */
+function refuseCursorModel(live: Live, model: string): boolean {
+  if (isCursorModelAllowed(model)) return false;
+  stopForBlockedModel(live, model);
+  return true;
+}
+
+function stopForBlockedModel(live: Live, model: string): void {
+  if (live.subagentRefused) return;
+  live.subagentRefused = true;
+  live.onEvent({ type: "session.error", message: cursorModelRefusal(model) });
+  void cancelCursorTurn(live.threadId);
+}
+
 function refreshCursorSubagents(live: Live): Promise<void> {
   if (live.subagentRefresh) return live.subagentRefresh;
   if (live.muteUpdates || !live.agentTools.size) return Promise.resolve();
@@ -997,6 +1257,7 @@ function refreshCursorSubagents(live: Live): Promise<void> {
       if (!live.agentTools.has(run.toolCallId)) continue;
       live.subagentRevisions[run.agentId] = run.revision;
       live.subagentRuns.set(run.toolCallId, run);
+      if (refuseCursorSubagentModel(live, run.model)) return;
       for (const event of cursorSubagentEvents(
         run,
         live.agentTools.get(run.toolCallId),
