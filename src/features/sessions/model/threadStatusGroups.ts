@@ -31,12 +31,19 @@ export function threadStatusGroup(
   return undefined;
 }
 
-/** Moves threads with a status ahead of the rest, keeping each run's order. */
-export function orderThreadsByStatus<T extends { id: string }>(
+/**
+ * Moves threads with a status ahead of the rest, keeping each run's order.
+ * Pinned threads stay first, as the list pages from the top and the Pinned
+ * group is built from what is shown.
+ */
+export function orderThreadsByStatus<
+  T extends { id: string; pinned?: boolean },
+>(
   threads: readonly T[],
   statusOf: (id: string) => ThreadStatusGroup | undefined,
 ): T[] {
   const rank = (thread: T) => {
+    if (thread.pinned) return -1;
     const status = statusOf(thread.id);
     return status ? RANK[status] : 3;
   };

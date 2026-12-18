@@ -27,4 +27,21 @@ describe("thread status groups", () => {
       "f",
     ]);
   });
+
+  it("keeps pinned threads first so paging never drops them", () => {
+    const threads = [
+      { id: "a" },
+      { id: "p1", pinned: true },
+      { id: "d" },
+      { id: "p2", pinned: true },
+      { id: "b" },
+    ];
+    expect(orderThreadsByStatus(threads, statusOf).map((t) => t.id)).toEqual([
+      "p1",
+      "p2",
+      "b",
+      "d",
+      "a",
+    ]);
+  });
 });
