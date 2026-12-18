@@ -32,6 +32,17 @@ const scenarios = JSON.parse(process.env.SCREENS_SCENARIOS ?? "null") ?? [
   { name: "light", query: "ls.colorScheme=light", colorScheme: "light" },
   { name: "empty", query: "empty" },
   {
+    // One thread waiting on an approval, one working, and one that finishes
+    // while another thread is focused.
+    name: "focused-statuses",
+    query: "ls.insetLayout=1&statuses",
+    steps: [
+      { type: "Ajoute les groupes par statut.", wait: 200 },
+      { press: "Enter", wait: 600 },
+      { press: "Control+4", wait: 3500 },
+    ],
+  },
+  {
     name: "settings-mcp",
     query: "ls.externalMcpAccess=1",
     steps: [
@@ -64,8 +75,16 @@ for (const scenario of scenarios) {
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${base}/tests/browser/screens.html?${scenario.query}`);
+    // A cold Vite start can serve the page before React mounts; wait for
+    // real UI so no capture comes out as a single flat colour.
+    await page.waitForFunction(
+      () => (document.getElementById("root")?.innerText.trim().length ?? 0) > 0,
+      undefined,
+      { timeout: 30000 },
+    );
     await page.waitForTimeout(1500);
     for (const step of scenario.steps ?? []) {
+      if (step.type) await page.keyboard.type(step.type);
       if (step.press) await page.keyboard.press(step.press);
       if (step.click) await page.locator(step.click).first().click();
       if (step.wait) await page.waitForTimeout(step.wait);
