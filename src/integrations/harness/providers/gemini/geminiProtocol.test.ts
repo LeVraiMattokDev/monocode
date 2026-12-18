@@ -44,6 +44,25 @@ describe("Gemini ACP protocol", () => {
     ).toBe("auto_edit");
   });
 
+  it("never lands on yolo unless Full access was chosen", () => {
+    for (const [mode, planning] of [
+      ["supervised", false],
+      ["auto", false],
+      ["auto-accept-edits", false],
+      ["full-access", true],
+    ] as const) {
+      expect(() => geminiModeId(mode, planning, ["yolo"])).toThrow(
+        /no approval mode that matches/,
+      );
+    }
+    expect(geminiModeId("full-access", false, ["yolo"])).toBe("yolo");
+    // A supervised turn never takes autoEdit's extra access either.
+    expect(() =>
+      geminiModeId("supervised", false, ["autoEdit", "yolo"]),
+    ).toThrow();
+    expect(() => geminiModeId("supervised", false, ["custom"])).toThrow();
+  });
+
   it("sends no mode to a session that advertised none", () => {
     expect(geminiModeId("full-access", false, [])).toBeNull();
     expect(geminiModeId("supervised", true, [])).toBeNull();

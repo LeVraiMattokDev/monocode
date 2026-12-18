@@ -81,7 +81,9 @@ export function geminiCurrentModeId(result: unknown): string | undefined {
 /**
  * Map MonoCode access levels onto Gemini approval modes, choosing only ids the
  * session advertised. Returns null when it advertised none, so an older CLI
- * without `session/set_mode` is never sent one.
+ * without `session/set_mode` is never sent one. Throws when it advertised
+ * modes but none that grants no more than the chosen access: yolo approves
+ * every tool, so only Full access may ever land on it.
  */
 export function geminiModeId(
   runtimeMode: RuntimeMode,
@@ -96,16 +98,22 @@ export function geminiModeId(
     }
     return undefined;
   };
-  const fallback = pick("default") ?? available[0]!;
+  const access = geminiAccessMode(runtimeMode);
   // Without a native plan mode, `default` plus client-side denial of
   // non-read permissions keeps a planning turn read-only.
-  if (planning) return pick("plan") ?? fallback;
-  const access = geminiAccessMode(runtimeMode);
-  if (access === "supervised") return fallback;
-  if (access === "auto-accept-edits") return pick("autoedit") ?? fallback;
-  // Only an explicit Full access choice turns on yolo, which approves every
-  // tool. Older sessions without yolo still auto-edit.
-  return pick("yolo") ?? pick("autoedit") ?? fallback;
+  const chosen = planning
+    ? pick("plan", "default")
+    : access === "supervised"
+      ? pick("default")
+      : access === "auto-accept-edits"
+        ? pick("autoedit", "default")
+        : pick("yolo", "autoedit", "default");
+  if (!chosen) throw new Error(geminiNoModeMessage(available));
+  return chosen;
+}
+
+export function geminiNoModeMessage(available: readonly string[]): string {
+  return `Gemini CLI offers no approval mode that matches this access level (it offers ${available.join(", ")}), so MonoCode stopped the turn instead of granting more access. Pick Full access to allow every tool.`;
 }
 
 /**

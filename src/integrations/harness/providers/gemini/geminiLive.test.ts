@@ -359,4 +359,33 @@ describe("Gemini live ACP sequence", () => {
     await expect(turn).resolves.toBeUndefined();
     await stopGeminiSession("gemini-live-stop");
   });
+
+  it("stops before the prompt when the CLI only offers yolo and Auto was chosen", async () => {
+    const turn = sendGeminiTurn({
+      sessionId: "gemini-live-yolo-only",
+      cwd: "/repo",
+      model: "gemini:auto",
+      runtimeMode: "auto",
+      text: "go",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    const settled = turn.then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+    await waitFor(() => count("initialize") === 1, "initialize");
+    reply(last("initialize").id!, { protocolVersion: 1 });
+    await waitFor(() => count("session/new") === 1, "session/new");
+    reply(last("session/new").id!, {
+      ...SETUP,
+      modes: {
+        currentModeId: "yolo",
+        availableModes: [{ id: "yolo", name: "YOLO" }],
+      },
+    });
+    expect(await settled).toMatch(/no approval mode that matches/);
+    expect(count("session/set_mode")).toBe(0);
+    expect(count("session/prompt")).toBe(0);
+  });
 });
