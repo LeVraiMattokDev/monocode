@@ -777,4 +777,97 @@ describe("cursor model policy", () => {
     expect(blockedErrors(events)).toHaveLength(0);
     expect(parse().some((m) => m.method === "session/cancel")).toBe(false);
   });
+
+  async function openTurn(
+    modelSettings: Record<string, string>,
+    configOptions: unknown[],
+  ) {
+    const events: HarnessEvent[] = [];
+    const turn = sendCursorTurn({
+      sessionId: "cursor-live",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      modelSettings,
+      runtimeMode: "supervised",
+      text: "explore the codebase",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+    const settled = turn.then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+    await waitFor(() => !!outboundRequest("initialize"), "initialize");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "authenticate");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/new"), "session/new");
+    reply(outboundRequest("session/new")!.id as number, {
+      sessionId: "cursor_1",
+      configOptions,
+    });
+    return { events, settled };
+  }
+
+  it("never lets a model setting pick another model", async () => {
+    const { settled } = await openTurn({ modelVariant: "claude-opus-5" }, [
+      { id: "model", category: "model", currentValue: "composer-2.5" },
+      { id: "modelVariant", category: "model" },
+    ]);
+    await waitFor(() => !!outboundRequest("session/prompt"), "session/prompt");
+    expect(
+      parse().some(
+        (message) =>
+          message.method === "session/set_config_option" &&
+          (message.params as { configId?: string }).configId ===
+            "modelVariant",
+      ),
+    ).toBe(false);
+    reply(outboundRequest("session/prompt")!.id as number, {
+      stopReason: "end_turn",
+    });
+    expect(await settled).toBe("completed");
+  });
+
+  it("checks the model again after settings that swap it", async () => {
+    const { settled } = await openTurn({ fast: "true" }, [
+      { id: "model", category: "model", currentValue: "composer-2.5" },
+      { id: "fast", currentValue: "false" },
+    ]);
+    await waitFor(
+      () => !!outboundRequest("session/set_config_option"),
+      "set fast",
+    );
+    // Cursor answers the setting with a different model in effect.
+    reply(outboundRequest("session/set_config_option")!.id as number, {
+      configOptions: [
+        { id: "model", category: "model", currentValue: "claude-opus-5" },
+        { id: "fast", currentValue: "true" },
+      ],
+    });
+    expect(await settled).toMatch(/claude-opus-5" is blocked/);
+    expect(outboundRequest("session/prompt")).toBeUndefined();
+  });
+
+  it("leaves an ordinary tool with a model input alone", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    request(78, "session/request_permission", {
+      sessionId: "cursor_1",
+      toolCall: {
+        toolCallId: "call_image",
+        kind: "other",
+        title: "Generate image",
+        rawInput: { _toolName: "mcp_image", model: "gpt-image-2" },
+      },
+      options: [{ optionId: "allow-once" }, { optionId: "reject-once" }],
+    });
+    await waitFor(
+      () => events.some((event) => event.type === "approval.requested"),
+      "approval.requested",
+    );
+    expect(blockedErrors(events)).toHaveLength(0);
+    expect(parse().some((m) => m.method === "session/cancel")).toBe(false);
+    reply(promptId, { stopReason: "end_turn" });
+    await turn.catch(() => undefined);
+  });
 });

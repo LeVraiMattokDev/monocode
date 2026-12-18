@@ -444,16 +444,26 @@ async function applyModelSelection(
     }
   }
   if (!switched) throw new Error(cursorModelSwitchRefusal(base));
-  const effective = currentConfigValue(live, live.modelConfigId);
-  if (effective !== undefined && !isCursorModelAllowed(effective)) {
-    throw new Error(cursorModelRefusal(effective));
-  }
 
   for (const [settingId, value] of Object.entries(settings)) {
     const configId = resolveSettingConfigId(live.configOptions, settingId);
-    if (!configId) continue;
+    // Settings tune the chosen model; they never pick another one.
+    if (!configId || isModelConfig(live, configId)) continue;
     await setConfigOption(live, configId, value).catch(() => undefined);
   }
+
+  // Check what Cursor will actually run, after every setting: a setting can
+  // swap the model, and an unknown model is never prompted.
+  const effective = currentConfigValue(live, live.modelConfigId) ?? base;
+  if (!isCursorModelAllowed(effective)) {
+    throw new Error(cursorModelRefusal(effective));
+  }
+}
+
+function isModelConfig(live: Live, configId: string): boolean {
+  if (configId === live.modelConfigId) return true;
+  const option = live.configOptions.find((entry) => entry.id === configId);
+  return option?.category === "model";
 }
 
 async function setConfigOption(
@@ -778,11 +788,15 @@ async function handlePermission(live: Live, id: number, params: unknown) {
     .map((item) => asRecord(item)?.optionId)
     .filter((value): value is string => typeof value === "string");
 
-  // Refuse a subagent on a blocked model before Cursor launches it.
+  // Refuse a subagent on a blocked model before Cursor launches it. Only a
+  // real subagent request counts: an ordinary tool may take a `model` input.
   if (
     refuseCursorSubagentModel(
       live,
       requestedSubagentModel(
+        live,
+        callId,
+        kind,
         tool.rawInput ?? tool.raw_input ?? tool.input ?? subject?.rawInput,
       ),
     )
@@ -920,8 +934,10 @@ function handleSessionUpdate(live: Live, params: unknown) {
       isCursorTaskListInput(rawInput, rawTitle);
     if (taskList) live.taskListTools.add(callId);
     if (
-      agent &&
-      refuseCursorSubagentModel(live, requestedSubagentModel(rawInput))
+      refuseCursorSubagentModel(
+        live,
+        requestedSubagentModel(live, callId, reportedKind, rawInput),
+      )
     )
       return;
     const toolKind = agent ? "agent" : taskList ? "tasks" : reportedKind;
@@ -1067,9 +1083,24 @@ function scheduleCursorSubagents(live: Live, delay: number): void {
   }, delay);
 }
 
-function requestedSubagentModel(rawInput: unknown): string | undefined {
+/**
+ * The model a subagent request asks for. Only Cursor's agent tool counts,
+ * named by its kind, its input or an earlier tool call; a `model` input on
+ * any other tool (an MCP tool, say) is that tool's own parameter.
+ */
+function requestedSubagentModel(
+  live: Live,
+  callId: string | undefined,
+  kind: string | undefined,
+  rawInput: unknown,
+): string | undefined {
   const input = asRecord(rawInput);
-  return input ? stringField(input, "model") : undefined;
+  if (!input) return undefined;
+  const subagent =
+    isCursorAgentInput(input) ||
+    isAgentToolName(kind ?? "") ||
+    (!!callId && live.agentTools.has(callId));
+  return subagent ? stringField(input, "model") : undefined;
 }
 
 /**
