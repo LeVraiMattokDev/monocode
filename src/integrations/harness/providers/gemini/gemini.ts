@@ -25,6 +25,8 @@ import {
   geminiCurrentModeId,
   geminiCurrentModelId,
   geminiModeId,
+  geminiModeSuits,
+  geminiNoModeMessage,
   geminiPermissionOptionId,
   geminiPromptBlocks,
   geminiSessionId,
@@ -45,6 +47,8 @@ type Live = {
   muteUpdates: boolean;
   /** The user stopped the turn. */
   cancelled: boolean;
+  /** A `session/prompt` is in flight. */
+  promptActive: boolean;
   /** The CLI exited on its own; set with its exit code. */
   exited?: { code: number | null };
   runtimeMode: RuntimeMode;
@@ -193,7 +197,10 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
   handlers.onNotification = (method, params) => {
     if (muteGate.current) return;
     const live = liveRef.current;
-    if (!live || live.muteUpdates) return;
+    if (!live) return;
+    // A mode change counts even when the turn's output is muted.
+    noteGeminiMode(live, method, params);
+    if (live.muteUpdates) return;
     handleNotification(live, method, params);
   };
   handlers.onRequest = (id, method, params) => {
@@ -286,6 +293,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       modeIds: geminiAvailableModeIds(setup),
       muteUpdates: didLoad,
       cancelled: false,
+      promptActive: false,
       runtimeMode: input.runtimeMode,
       planning: input.intent === "plan",
       onEvent: input.onEvent,
@@ -340,8 +348,11 @@ async function applyRuntimeMode(
   runtimeMode: RuntimeMode,
   planning: boolean,
 ): Promise<void> {
-  const modeId = geminiModeId(runtimeMode, planning, live.modeIds);
-  if (!modeId || modeId === live.modeId) return;
+  // Also refuses a session stuck in a mode that grants more than asked.
+  const modeId = geminiModeId(runtimeMode, planning, live.modeIds, live.modeId);
+  // Sent on every turn, whatever the cache says: Gemini changes modes on
+  // its own (plan → default after an approval, for one).
+  if (!modeId) return;
   await live.acp.request(
     "session/set_mode",
     { sessionId: live.acpSessionId, modeId },
@@ -359,9 +370,12 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
       { sessionId: live.acpSessionId, prompt: blocks },
       PROMPT_TIMEOUT_MS,
     );
+    live.promptActive = true;
     input.onAccepted?.();
     await pending;
+    live.promptActive = false;
   } catch (caught) {
+    live.promptActive = false;
     if (live.cancelled) return;
     const error = live.exited ? geminiExitError(live.exited.code) : caught;
     const detail = error instanceof Error ? error.message : String(error);
@@ -381,16 +395,32 @@ export function geminiExitError(code: number | null): Error {
   );
 }
 
+/**
+ * Tracks the mode Gemini says it is in, and stops a running turn that moved
+ * to a mode granting more than the access chosen for it (yolo on a
+ * supervised turn, say).
+ */
+function noteGeminiMode(live: Live, method: string, params: unknown): void {
+  if (method !== "session/update") return;
+  const update = asRecord(asRecord(params)?.update);
+  if (update?.sessionUpdate !== "current_mode_update") return;
+  const raw = update.currentModeId ?? update.current_mode_id;
+  if (typeof raw !== "string" || !raw.trim()) return;
+  const modeId = raw.trim();
+  live.modeId = modeId;
+  if (!live.promptActive || live.cancelled) return;
+  if (geminiModeSuits(live.runtimeMode, live.planning, modeId)) return;
+  live.onEvent({
+    type: "session.error",
+    message: geminiNoModeMessage(live.runtimeMode, live.planning, [], modeId),
+  });
+  for (const [threadId, entry] of liveByThread) {
+    if (entry === live) void cancelGeminiTurn(threadId);
+  }
+}
+
 function handleNotification(live: Live, method: string, params: unknown): void {
   if (method !== "session/update") return;
-  // Gemini can leave a mode on its own (plan → default after approval), so
-  // track it to re-apply MonoCode's choice on the next turn.
-  const update = asRecord(asRecord(params)?.update);
-  if (update?.sessionUpdate === "current_mode_update") {
-    const modeId = update.currentModeId ?? update.current_mode_id;
-    if (typeof modeId === "string" && modeId.trim())
-      live.modeId = modeId.trim();
-  }
   const events = eventsFromAcpUpdate(params);
   for (const event of live.subagents.route(params, events)) {
     live.onEvent(event);

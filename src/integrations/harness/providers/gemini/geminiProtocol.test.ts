@@ -8,6 +8,7 @@ import {
   geminiCurrentModeId,
   geminiCurrentModelId,
   geminiModeId,
+  geminiNoModeMessage,
   geminiModelName,
   geminiPermissionOptionId,
   geminiPromptBlocks,
@@ -52,7 +53,7 @@ describe("Gemini ACP protocol", () => {
       ["full-access", true],
     ] as const) {
       expect(() => geminiModeId(mode, planning, ["yolo"])).toThrow(
-        /no approval mode that matches/,
+        /needs one of Gemini CLI's approval modes/,
       );
     }
     expect(geminiModeId("full-access", false, ["yolo"])).toBe("yolo");
@@ -61,6 +62,33 @@ describe("Gemini ACP protocol", () => {
       geminiModeId("supervised", false, ["autoEdit", "yolo"]),
     ).toThrow();
     expect(() => geminiModeId("supervised", false, ["custom"])).toThrow();
+  });
+
+  it("refuses a session stuck in an unsuitable mode with none to choose from", () => {
+    // currentModeId: "yolo" and no selectable modes.
+    expect(() => geminiModeId("supervised", false, [], "yolo")).toThrow(
+      /is in yolo mode and offers no other/,
+    );
+    expect(() => geminiModeId("auto", false, [], "yolo")).toThrow();
+    expect(() => geminiModeId("full-access", true, [], "yolo")).toThrow();
+    expect(() => geminiModeId("supervised", false, [], "autoEdit")).toThrow();
+    // Full access accepts it, and a suitable or unreported mode passes.
+    expect(geminiModeId("full-access", false, [], "yolo")).toBeNull();
+    expect(geminiModeId("supervised", false, [], "default")).toBeNull();
+    expect(geminiModeId("supervised", true, [], "plan")).toBeNull();
+    expect(geminiModeId("supervised", false, [], undefined)).toBeNull();
+  });
+
+  it("names the modes the requested turn is missing", () => {
+    const planning = geminiNoModeMessage("full-access", true, ["yolo"]);
+    expect(planning).toContain("A planning turn needs one of");
+    expect(planning).toContain("plan, default");
+    expect(planning).toContain("offers only yolo");
+    expect(planning).not.toMatch(/Full access/i);
+    const supervised = geminiNoModeMessage("supervised", false, [], "yolo");
+    expect(supervised).toContain("A turn with Supervised access");
+    expect(supervised).toContain("default, plan");
+    expect(supervised).not.toMatch(/Pick Full access/i);
   });
 
   it("sends no mode to a session that advertised none", () => {

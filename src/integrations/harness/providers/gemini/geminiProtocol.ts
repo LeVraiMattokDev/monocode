@@ -79,42 +79,87 @@ export function geminiCurrentModeId(result: unknown): string | undefined {
 }
 
 /**
+ * The Gemini approval modes a turn may run in, most wanted first. A mode is
+ * listed only when it grants no more than the chosen access: yolo approves
+ * every tool, so only a Full access turn that is not planning accepts it.
+ */
+export function geminiModesFor(
+  runtimeMode: RuntimeMode,
+  planning: boolean,
+): string[] {
+  // Without a native plan mode, `default` plus client-side denial of
+  // non-read permissions keeps a planning turn read-only.
+  if (planning) return ["plan", "default"];
+  const access = geminiAccessMode(runtimeMode);
+  if (access === "supervised") return ["default", "plan"];
+  if (access === "auto-accept-edits") return ["autoedit", "default", "plan"];
+  return ["yolo", "autoedit", "default", "plan"];
+}
+
+/** True when `modeId` grants no more than the turn's access. */
+export function geminiModeSuits(
+  runtimeMode: RuntimeMode,
+  planning: boolean,
+  modeId: string,
+): boolean {
+  return geminiModesFor(runtimeMode, planning).includes(normalizeMode(modeId));
+}
+
+/**
  * Map MonoCode access levels onto Gemini approval modes, choosing only ids the
- * session advertised. Returns null when it advertised none, so an older CLI
- * without `session/set_mode` is never sent one. Throws when it advertised
- * modes but none that grants no more than the chosen access: yolo approves
- * every tool, so only Full access may ever land on it.
+ * session advertised. Returns null when nothing needs sending: the session
+ * advertised no modes (an older CLI without `session/set_mode`) and its
+ * current mode, when it reported one, suits the turn. Throws when the turn
+ * would otherwise run with more access than chosen: the CLI offers no
+ * suitable mode, or it sits in an unsuitable one and offers no way out.
  */
 export function geminiModeId(
   runtimeMode: RuntimeMode,
   planning: boolean,
   available: readonly string[],
+  current?: string,
 ): string | null {
-  if (available.length === 0) return null;
-  const pick = (...wanted: string[]) => {
-    for (const want of wanted) {
-      const hit = available.find((id) => normalizeMode(id) === want);
-      if (hit) return hit;
+  const wanted = geminiModesFor(runtimeMode, planning);
+  if (available.length === 0) {
+    if (current && !geminiModeSuits(runtimeMode, planning, current)) {
+      throw new Error(geminiNoModeMessage(runtimeMode, planning, [], current));
     }
-    return undefined;
-  };
-  const access = geminiAccessMode(runtimeMode);
-  // Without a native plan mode, `default` plus client-side denial of
-  // non-read permissions keeps a planning turn read-only.
-  const chosen = planning
-    ? pick("plan", "default")
-    : access === "supervised"
-      ? pick("default")
-      : access === "auto-accept-edits"
-        ? pick("autoedit", "default")
-        : pick("yolo", "autoedit", "default");
-  if (!chosen) throw new Error(geminiNoModeMessage(available));
-  return chosen;
+    return null;
+  }
+  // With modes to choose from, a more restrictive one than asked is only a
+  // last resort for the access levels, never the first pick.
+  for (const want of wanted) {
+    const hit = available.find((id) => normalizeMode(id) === want);
+    if (hit) return hit;
+  }
+  throw new Error(
+    geminiNoModeMessage(runtimeMode, planning, available, current),
+  );
 }
 
-export function geminiNoModeMessage(available: readonly string[]): string {
-  return `Gemini CLI offers no approval mode that matches this access level (it offers ${available.join(", ")}), so MonoCode stopped the turn instead of granting more access. Pick Full access to allow every tool.`;
+/** Says which modes the requested turn needs and what the CLI has instead. */
+export function geminiNoModeMessage(
+  runtimeMode: RuntimeMode,
+  planning: boolean,
+  available: readonly string[],
+  current?: string,
+): string {
+  const needed = geminiModesFor(runtimeMode, planning).join(", ");
+  const turn = planning
+    ? "A planning turn"
+    : `A turn with ${RUNTIME_MODE_NAME[runtimeMode]} access`;
+  const offered = available.length
+    ? `offers only ${available.join(", ")}`
+    : `is in ${current} mode and offers no other`;
+  return `${turn} needs one of Gemini CLI's approval modes ${needed}, but this session ${offered}. MonoCode stopped the turn instead of granting more access.`;
 }
+
+const RUNTIME_MODE_NAME: Record<RuntimeMode, string> = {
+  supervised: "Supervised",
+  "auto-accept-edits": "Auto-accept edits",
+  auto: "Auto",
+  "full-access": "Full",
+};
 
 /**
  * The access a Gemini session really gets. Gemini has no AI reviewer to back
