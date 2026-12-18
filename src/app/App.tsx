@@ -44,6 +44,12 @@ import {
 } from "../features/agent-app/model/agentApp";
 import { useNarrowWindow } from "../shared/hooks/useNarrowWindow";
 import {
+  RELAY_REVIEW_TITLE,
+  buildRelayReviewRequest,
+  relayReviewers,
+  type RelayFinding,
+} from "../features/sessions/model/relayReview";
+import {
   EXTERNAL_ACTIONS,
   configureExternalAccess,
   externalProjects,
@@ -72,7 +78,10 @@ import {
   type ControlOutcome,
 } from "../features/orchestration/model/orchestration";
 import { modelsFor } from "../features/sessions/model/models";
-import { isHarnessAvailable } from "../integrations/harness/core/availability";
+import {
+  hasProbedHarnessAvailability,
+  isHarnessAvailable,
+} from "../integrations/harness/core/availability";
 import {
   completeOrchestrationProposal,
   completeOrRepairOrchestrationProposal,
@@ -9929,6 +9938,63 @@ function Workspace({
     },
     [onSubmit, openSessionBeside],
   );
+  // Relay review: the other big providers review the turn one after another
+  // in the same working copy, each in a pane beside the previous one, and
+  // each prompt carries the earlier reviewers' findings.
+  const onRelayReview = useCallback(
+    (sourceId: string, turn: Block[]) => {
+      const source = sessionsRef.current.find(
+        (session) => session.id === sourceId,
+      );
+      if (!source || source.worktreeRemoved) return;
+      const from = harnessForTurn(source.blocks, turn, source.harness);
+      const chain = relayReviewers(
+        from,
+        (id) => !hasProbedHarnessAvailability() || isHarnessAvailable(id),
+      );
+      const cwd = sessionWorkCwd(source);
+      const earlier: RelayFinding[] = [];
+      const step = (index: number, besideId: string) => {
+        const harness = chain[index];
+        if (!harness) return;
+        const request = buildRelayReviewRequest({
+          from,
+          to: harness,
+          turn,
+          cwd,
+          step: index + 1,
+          of: chain.length,
+          earlier,
+        });
+        const session = {
+          ...newSession(
+            harness,
+            source.cwd,
+            undefined,
+            source.runtimeMode,
+          ),
+          worktreeCwd: source.worktreeCwd,
+          branch: source.branch,
+          title: formatSessionTitle(
+            harness,
+            `${RELAY_REVIEW_TITLE} ${index + 1}/${chain.length}`,
+          ),
+        };
+        openSessionBeside(besideId, session, source.cwd);
+        onSubmit(session.id, request.prompt, [], {
+          ...request.options,
+          onSettled: (outcome) => {
+            // A failed or stopped review ends the relay; the user decides.
+            if (outcome.status !== "completed") return;
+            earlier.push({ harness, report: outcome.text });
+            step(index + 1, session.id);
+          },
+        });
+      };
+      step(0, sourceId);
+    },
+    [onSubmit, openSessionBeside],
+  );
   const updateBtwThread = useCallback(
     (
       sessionId: string,
@@ -13602,6 +13668,7 @@ function Workspace({
     onOpenPlan,
     onBuildPlan,
     onSecondOpinion,
+    onRelayReview,
     onHandoff,
     onBtwSubmit,
     onBtwRetry,
@@ -13751,6 +13818,7 @@ function Workspace({
             // The Mono runs this session; handing it off or asking for a
             // second opinion belongs in its own tab.
             onSecondOpinion={undefined}
+            onRelayReview={undefined}
             onHandoff={undefined}
             visible={monoCovers}
             focused={monoShownSessionActive && !projectTerminalFocused}
