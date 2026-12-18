@@ -30,6 +30,7 @@ vi.mock("../../core/child", () => ({
 
 const {
   bindGeminiSession,
+  cancelGeminiTurn,
   respondGeminiApproval,
   sendGeminiTurn,
   stopGeminiSession,
@@ -262,5 +263,100 @@ describe("Gemini live ACP sequence", () => {
     await turn;
     expect(count("session/new")).toBe(0);
     await stopGeminiSession("gemini-live-load");
+  });
+
+  it("fails the turn when the CLI dies mid-prompt, and asks before commands in Auto", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendGeminiTurn({
+      sessionId: "gemini-live-crash",
+      cwd: "/repo",
+      model: "gemini:auto",
+      runtimeMode: "auto",
+      text: "refactor it",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+    const settled = turn.then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+    await waitFor(() => count("initialize") === 1, "initialize");
+    reply(last("initialize").id!, { protocolVersion: 1 });
+    await waitFor(() => count("session/new") === 1, "session/new");
+    reply(last("session/new").id!, SETUP);
+    // Auto is not Full access: no yolo, so commands still need approval.
+    await waitFor(() => count("session/set_mode") === 1, "set_mode");
+    expect(last("session/set_mode").params?.modeId).toBe("autoEdit");
+    reply(last("session/set_mode").id!, {});
+    await waitFor(() => count("session/prompt") === 1, "session/prompt");
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 91,
+        method: "session/request_permission",
+        params: {
+          sessionId: "gemini-session-1",
+          toolCall: {
+            toolCallId: "call-2",
+            title: "rm -rf build",
+            kind: "execute",
+          },
+          options: [
+            { optionId: "proceed_once", kind: "allow_once", name: "Allow" },
+            { optionId: "cancel", kind: "reject_once", name: "Reject" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () => events.some((event) => event.type === "approval.requested"),
+      "approval.requested",
+    );
+    respondGeminiApproval("gemini-live-crash", 91, "deny");
+
+    // A partial reply, then the process dies on its own.
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "gemini-session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Half of the" },
+          },
+        },
+      }),
+    );
+    onExit?.(139);
+    expect(await settled).toMatch(/exited unexpectedly \(code 139\)/);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.error" &&
+          /exited unexpectedly/.test(event.message),
+      ),
+    ).toBe(true);
+  });
+
+  it("treats a stop the user asked for as a stop, not a failure", async () => {
+    const turn = sendGeminiTurn({
+      sessionId: "gemini-live-stop",
+      cwd: "/repo",
+      model: "gemini:auto",
+      runtimeMode: "supervised",
+      text: "go",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await waitFor(() => count("initialize") === 1, "initialize");
+    reply(last("initialize").id!, { protocolVersion: 1 });
+    await waitFor(() => count("session/new") === 1, "session/new");
+    reply(last("session/new").id!, SETUP);
+    await waitFor(() => count("session/prompt") === 1, "session/prompt");
+    await cancelGeminiTurn("gemini-live-stop");
+    onExit?.(null);
+    await expect(turn).resolves.toBeUndefined();
+    await stopGeminiSession("gemini-live-stop");
   });
 });

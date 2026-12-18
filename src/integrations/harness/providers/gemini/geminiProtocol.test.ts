@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  geminiAccessMode,
   geminiAcpFlagOrder,
   geminiAcpFlagRejected,
   geminiAvailableModeIds,
@@ -24,7 +25,8 @@ describe("Gemini ACP protocol", () => {
     expect(geminiModeId("auto-accept-edits", false, ALL_MODES)).toBe(
       "autoEdit",
     );
-    expect(geminiModeId("auto", false, ALL_MODES)).toBe("yolo");
+    // Auto never approves every tool: only Full access gets yolo.
+    expect(geminiModeId("auto", false, ALL_MODES)).toBe("autoEdit");
     expect(geminiModeId("full-access", false, ALL_MODES)).toBe("yolo");
     expect(geminiModeId("full-access", true, ALL_MODES)).toBe("plan");
   });
@@ -220,5 +222,13 @@ describe("Gemini ACP protocol", () => {
     expect(geminiStartupError(new Error("initialize timed out")).message).toBe(
       "Gemini CLI did not start. Run `gemini` once in a terminal to sign in with Google (or choose GEMINI_API_KEY there), then retry.",
     );
+  });
+});
+
+describe("geminiAccessMode", () => {
+  it("keeps auto from approving commands", () => {
+    expect(geminiAccessMode("auto")).toBe("auto-accept-edits");
+    expect(geminiAccessMode("full-access")).toBe("full-access");
+    expect(geminiAccessMode("supervised")).toBe("supervised");
   });
 });

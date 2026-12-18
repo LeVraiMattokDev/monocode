@@ -19,6 +19,7 @@ import { launchGeminiAcp } from "./geminiLaunch";
 import {
   GEMINI_AUTH_HELP,
   asRecord,
+  geminiAccessMode,
   geminiAvailableModeIds,
   geminiAvailableModelIds,
   geminiCurrentModeId,
@@ -42,7 +43,10 @@ type Live = {
   modeId: string;
   modeIds: string[];
   muteUpdates: boolean;
+  /** The user stopped the turn. */
   cancelled: boolean;
+  /** The CLI exited on its own; set with its exit code. */
+  exited?: { code: number | null };
   runtimeMode: RuntimeMode;
   planning: boolean;
   onEvent: (event: HarnessEvent) => void;
@@ -219,8 +223,10 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
         handlers,
         initTimeoutMs: INIT_TIMEOUT_MS,
         onExit: (code) => {
+          // An exit nobody asked for is a failure, not a stop: the turn must
+          // not finish as completed with a partial reply.
           const live = liveRef.current;
-          if (live) live.cancelled = true;
+          if (live && !live.cancelled) live.exited = { code };
           acp?.close(new Error("Gemini CLI exited"));
           liveByThread.delete(input.sessionId);
           emit({ type: "session.ended", code });
@@ -355,8 +361,9 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
     );
     input.onAccepted?.();
     await pending;
-  } catch (error) {
+  } catch (caught) {
     if (live.cancelled) return;
+    const error = live.exited ? geminiExitError(live.exited.code) : caught;
     const detail = error instanceof Error ? error.message : String(error);
     live.onEvent({
       type: "session.error",
@@ -366,6 +373,12 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
     });
     throw error;
   }
+}
+
+export function geminiExitError(code: number | null): Error {
+  return new Error(
+    `Gemini CLI exited unexpectedly${code === null ? "" : ` (code ${code})`} before the turn finished.`,
+  );
 }
 
 function handleNotification(live: Live, method: string, params: unknown): void {
@@ -428,7 +441,13 @@ async function handlePermission(
 
   // Gemini's own approval modes cover most of this; the client check catches
   // requests from a CLI that advertised no modes at all.
-  if (pickAutoOption(live.runtimeMode, request.kind, request.optionIds)) {
+  if (
+    pickAutoOption(
+      geminiAccessMode(live.runtimeMode),
+      request.kind,
+      request.optionIds,
+    )
+  ) {
     await respondPermission(
       live,
       id,

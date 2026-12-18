@@ -100,11 +100,21 @@ export function geminiModeId(
   // Without a native plan mode, `default` plus client-side denial of
   // non-read permissions keeps a planning turn read-only.
   if (planning) return pick("plan") ?? fallback;
-  if (runtimeMode === "supervised") return fallback;
-  if (runtimeMode === "auto-accept-edits") return pick("autoedit") ?? fallback;
-  // Gemini has no AI reviewer, so `auto` gets the same access as Hermes
-  // gives it: no prompts. Older sessions without yolo still auto-edit.
+  const access = geminiAccessMode(runtimeMode);
+  if (access === "supervised") return fallback;
+  if (access === "auto-accept-edits") return pick("autoedit") ?? fallback;
+  // Only an explicit Full access choice turns on yolo, which approves every
+  // tool. Older sessions without yolo still auto-edit.
   return pick("yolo") ?? pick("autoedit") ?? fallback;
+}
+
+/**
+ * The access a Gemini session really gets. Gemini has no AI reviewer to back
+ * `auto`, so it auto-accepts edits and still asks before commands; only
+ * Full access approves everything.
+ */
+export function geminiAccessMode(runtimeMode: RuntimeMode): RuntimeMode {
+  return runtimeMode === "auto" ? "auto-accept-edits" : runtimeMode;
 }
 
 function normalizeMode(id: string): string {
