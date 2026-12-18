@@ -89,6 +89,10 @@ describe("Gemini ACP protocol", () => {
     expect(supervised).toContain("A turn with Supervised access");
     expect(supervised).toContain("default, plan");
     expect(supervised).not.toMatch(/Pick Full access/i);
+    // Modes are spelled the way Gemini CLI spells them.
+    expect(geminiNoModeMessage("auto", false, ["yolo"])).toContain(
+      "autoEdit, default, plan",
+    );
   });
 
   it("sends no mode to a session that advertised none", () => {

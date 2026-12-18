@@ -513,18 +513,18 @@ async function setConfigOption(
       value,
     },
   );
-  // Cursor announced a model while this was in flight: that is the newer
-  // word, so this reply changes nothing.
-  if (live.modelAnnouncements !== announced) return;
+  // Cursor announced a model while this was in flight: that is newer than
+  // the value asked for, so only what the reply itself reports still counts.
+  const overtaken = live.modelAnnouncements !== announced;
   const isModel = configId === live.modelConfigId;
-  if (isModel) live.currentModel = String(value);
+  if (isModel && !overtaken) live.currentModel = String(value);
   if (result?.configOptions) {
     live.configOptions = readConfigOptions(result.configOptions);
     live.modelConfigId = extractModelConfigId(result) || live.modelConfigId;
     // What Cursor echoes back is newer than what was asked.
     live.currentModel =
       currentConfigValue(live, live.modelConfigId) || live.currentModel;
-  } else {
+  } else if (!overtaken) {
     rememberConfigValue(live, configId, value);
   }
 }
@@ -1193,7 +1193,7 @@ function noteCursorTool(
   agent: boolean,
   rawInput: unknown,
 ): string | undefined {
-  const input = asRecord(rawInput);
+  const input = asRecord(parsedToolInput(rawInput));
   const model = input ? stringField(input, "model") : undefined;
   const subagent = agent || (!!input && isCursorAgentInput(input));
   if (!callId) return subagent ? model : undefined;
@@ -1202,6 +1202,17 @@ function noteCursorTool(
   return live.subagentCalls.has(callId)
     ? live.toolModels.get(callId)
     : undefined;
+}
+
+/** Tool arguments, which some Cursor builds send as a JSON string. */
+function parsedToolInput(rawInput: unknown): unknown {
+  if (typeof rawInput !== "string" || !rawInput.trim().startsWith("{"))
+    return rawInput;
+  try {
+    return JSON.parse(rawInput);
+  } catch {
+    return rawInput;
+  }
 }
 
 /**

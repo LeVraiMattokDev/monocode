@@ -144,14 +144,38 @@ export function geminiNoModeMessage(
   available: readonly string[],
   current?: string,
 ): string {
-  const needed = geminiModesFor(runtimeMode, planning).join(", ");
+  const offered = available.length
+    ? `this session offers only ${available.join(", ")}`
+    : `this session is in ${current} mode and offers no other`;
+  return modeMessage(runtimeMode, planning, offered);
+}
+
+/** For a session that left a suitable mode by itself. */
+export function geminiModeDriftMessage(
+  runtimeMode: RuntimeMode,
+  planning: boolean,
+  modeId: string,
+): string {
+  return modeMessage(
+    runtimeMode,
+    planning,
+    `Gemini CLI switched this session to ${modeId} mode`,
+  );
+}
+
+function modeMessage(
+  runtimeMode: RuntimeMode,
+  planning: boolean,
+  found: string,
+): string {
+  // Written the way Gemini CLI spells them.
+  const needed = geminiModesFor(runtimeMode, planning)
+    .map((mode) => (mode === "autoedit" ? "autoEdit" : mode))
+    .join(", ");
   const turn = planning
     ? "A planning turn"
     : `A turn with ${RUNTIME_MODE_NAME[runtimeMode]} access`;
-  const offered = available.length
-    ? `offers only ${available.join(", ")}`
-    : `is in ${current} mode and offers no other`;
-  return `${turn} needs one of Gemini CLI's approval modes ${needed}, but this session ${offered}. MonoCode stopped the turn instead of granting more access.`;
+  return `${turn} needs one of Gemini CLI's approval modes ${needed}, but ${found}. MonoCode stopped the turn instead of granting more access.`;
 }
 
 const RUNTIME_MODE_NAME: Record<RuntimeMode, string> = {

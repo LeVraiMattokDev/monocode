@@ -484,10 +484,37 @@ describe("Gemini live ACP sequence", () => {
       events.some(
         (event) =>
           event.type === "session.error" &&
-          /is in yolo mode/.test(event.message),
+          /Gemini CLI switched this session to yolo mode/.test(event.message),
       ),
     ).toBe(true);
     await settled;
     await stopGeminiSession("gemini-live-drift");
+  });
+
+  it("never prompts when Gemini moves to yolo while the mode is being set", async () => {
+    const { settled } = await open(
+      "gemini-live-race",
+      "supervised",
+      SETUP.modes,
+    );
+    await waitFor(() => count("session/set_mode") === 1, "set_mode");
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "gemini-session-1",
+          update: {
+            sessionUpdate: "current_mode_update",
+            currentModeId: "yolo",
+          },
+        },
+      }),
+    );
+    reply(last("session/set_mode").id!, {});
+    expect(await settled).toMatch(
+      /needs one of Gemini CLI's approval modes default, plan, but Gemini CLI switched this session to yolo mode/,
+    );
+    expect(count("session/prompt")).toBe(0);
   });
 });

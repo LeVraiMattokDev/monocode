@@ -1038,4 +1038,50 @@ describe("cursor model policy", () => {
     reply(promptId, { stopReason: "cancelled" });
     await turn.catch(() => undefined);
   });
+
+  it("reads the options echoed by a selection reply that an announcement overtook", async () => {
+    const { promptId, turn } = await startTurn("cursor-live");
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+
+    const settled = sendTurn();
+    await waitFor(
+      () => outboundRequests("session/set_config_option").length === 2,
+      "second selection",
+    );
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: { sessionUpdate: "current_model_update", currentModelId: "composer-2.5" },
+    });
+    // The reply itself reports another, blocked, model.
+    reply(outboundRequests("session/set_config_option")[1]!.id as number, {
+      configOptions: [
+        { id: "model", category: "model", currentValue: "gpt-5.4" },
+      ],
+    });
+    expect(await settled).toMatch(/gpt-5.4" is blocked/);
+    expect(outboundRequests("session/prompt")).toHaveLength(1);
+  });
+
+  it("reads subagent arguments sent as a JSON string", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_agent",
+        title: "Task: Explore auth",
+        kind: "other",
+        status: "pending",
+        rawInput: JSON.stringify({ description: "Explore", model: "gpt-5.4" }),
+      },
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
 });

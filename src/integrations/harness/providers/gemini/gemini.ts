@@ -26,7 +26,7 @@ import {
   geminiCurrentModelId,
   geminiModeId,
   geminiModeSuits,
-  geminiNoModeMessage,
+  geminiModeDriftMessage,
   geminiPermissionOptionId,
   geminiPromptBlocks,
   geminiSessionId,
@@ -44,6 +44,8 @@ type Live = {
   canSetModel: boolean;
   modeId: string;
   modeIds: string[];
+  /** Counts the modes Gemini announced on its own. */
+  modeAnnouncements: number;
   muteUpdates: boolean;
   /** The user stopped the turn. */
   cancelled: boolean;
@@ -291,6 +293,7 @@ async function ensureLive(input: HarnessSessionInput): Promise<Live> {
       canSetModel: true,
       modeId: geminiCurrentModeId(setup) ?? "",
       modeIds: geminiAvailableModeIds(setup),
+      modeAnnouncements: 0,
       muteUpdates: didLoad,
       cancelled: false,
       promptActive: false,
@@ -353,12 +356,16 @@ async function applyRuntimeMode(
   // Sent on every turn, whatever the cache says: Gemini changes modes on
   // its own (plan → default after an approval, for one).
   if (!modeId) return;
+  const announced = live.modeAnnouncements;
   await live.acp.request(
     "session/set_mode",
     { sessionId: live.acpSessionId, modeId },
     CONTROL_TIMEOUT_MS,
   );
-  live.modeId = modeId;
+  // A mode Gemini announced while this was in flight is the newer word.
+  if (live.modeAnnouncements === announced) live.modeId = modeId;
+  else if (!geminiModeSuits(runtimeMode, planning, live.modeId))
+    throw new Error(geminiModeDriftMessage(runtimeMode, planning, live.modeId));
 }
 
 async function prompt(live: Live, input: SendTurnInput): Promise<void> {
@@ -408,11 +415,12 @@ function noteGeminiMode(live: Live, method: string, params: unknown): void {
   if (typeof raw !== "string" || !raw.trim()) return;
   const modeId = raw.trim();
   live.modeId = modeId;
+  live.modeAnnouncements += 1;
   if (!live.promptActive || live.cancelled) return;
   if (geminiModeSuits(live.runtimeMode, live.planning, modeId)) return;
   live.onEvent({
     type: "session.error",
-    message: geminiNoModeMessage(live.runtimeMode, live.planning, [], modeId),
+    message: geminiModeDriftMessage(live.runtimeMode, live.planning, modeId),
   });
   for (const [threadId, entry] of liveByThread) {
     if (entry === live) void cancelGeminiTurn(threadId);
