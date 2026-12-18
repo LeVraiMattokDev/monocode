@@ -7,6 +7,7 @@ import {
   EXTERNAL_SOURCE_ID,
   externalMcpConfig,
   externalProjects,
+  externalScope,
   externalSource,
   listExternalProjects,
 } from "./externalAccess";
@@ -75,7 +76,7 @@ describe("external assistant access", () => {
       isMono: () => false,
       monoOf: (id: string) =>
         id === EXTERNAL_SOURCE_ID
-          ? { id, projects: externalProjects() }
+          ? externalScope(externalProjects())
           : undefined,
       worktrees: vi.fn(),
     } as unknown as AgentAppHost;
@@ -89,6 +90,10 @@ describe("external assistant access", () => {
     )) as { id: string; cwd: string };
     expect(started.id).toBe("app-external-bloup-1");
     expect(started.cwd).toBe("/work/site");
+    // With default options the thread is listed in the sidebar.
+    expect(
+      vi.mocked(host.start).mock.calls[0]![0].sidebarHidden,
+    ).toBeUndefined();
 
     await expect(
       handleAgentApp(

@@ -35,6 +35,19 @@ export const EXTERNAL_ACTIONS: ReadonlySet<string> = new Set([
   "notes.write",
 ]);
 
+/**
+ * The scope an external assistant works in: every local project, and the
+ * threads it starts stay listed in the sidebar like a regular /operator
+ * thread's, since there is no Mono chat to find them in.
+ */
+export function externalScope(projects: string[]) {
+  return {
+    id: EXTERNAL_SOURCE_ID,
+    projects,
+    showStartedSessionsInSidebar: true,
+  };
+}
+
 const ENABLED_KEY = "monocode.externalMcpAccess";
 export const EXTERNAL_ACCESS_CHANGED = "monocode:external-access-changed";
 

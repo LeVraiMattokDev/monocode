@@ -53,6 +53,7 @@ import {
   EXTERNAL_ACTIONS,
   configureExternalAccess,
   externalProjects,
+  externalScope,
   externalSource,
   listExternalProjects,
   loadExternalAccessEnabled,
@@ -11781,7 +11782,7 @@ function Workspace({
             isHabitRun: (id) => isHabitRun(id),
             monoOf: (id) => {
               if (externalProjectPaths && id === source.id)
-                return { id, projects: externalProjectPaths };
+                return externalScope(externalProjectPaths);
               const mono =
                 monoForSession(id) ?? findMono(habitRunMono(id) ?? "");
               return (
