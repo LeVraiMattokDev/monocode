@@ -2,6 +2,7 @@ import { TurnNotReadyError } from "../../core/types";
 import {
   CURSOR_SUBAGENT_POLICY,
   cursorModelRefusal,
+  cursorModelSwitchRefusal,
   isCursorModelAllowed,
   isCursorSubagentModelAllowed,
 } from "../../../../features/sessions/model/modelPolicy";
@@ -109,6 +110,8 @@ type Live = {
   threadId: string;
   /** The model policy was sent ahead of a prompt in this ACP session. */
   policySent: boolean;
+  /** Set once this turn was stopped for a subagent on a blocked model. */
+  subagentRefused: boolean;
 };
 
 type Resume = {
@@ -143,6 +146,7 @@ export async function sendCursorTurn(input: SendTurnInput): Promise<void> {
     .catch(() => undefined)
     .then(async () => {
       live.cancelled = false;
+      live.subagentRefused = false;
       live.muteUpdates = false;
       scheduleCursorToolEnrichment(live, 0);
       try {
@@ -392,6 +396,7 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
       turns: Promise.resolve(),
       threadId: input.sessionId,
       policySent: false,
+      subagentRefused: false,
     };
     liveRef.current = live;
     liveByThread.set(input.sessionId, live);
@@ -420,15 +425,28 @@ async function applyModelSelection(
   if (!isCursorModelAllowed(base)) throw new Error(cursorModelRefusal(base));
   const settings = input.modelSettings ?? {};
 
+  // Never send a prompt unless Cursor confirmed the model: a refused switch
+  // would leave a resumed session on whatever model it ran last.
+  let switched = false;
   try {
     await setConfigOption(live, live.modelConfigId, base);
+    switched = true;
   } catch {
-    await live.acp
-      .request("session/set_model", {
+    try {
+      await live.acp.request("session/set_model", {
         sessionId: live.acpSessionId,
         modelId: base,
-      })
-      .catch(() => undefined);
+      });
+      rememberConfigValue(live, live.modelConfigId, base);
+      switched = true;
+    } catch {
+      switched = false;
+    }
+  }
+  if (!switched) throw new Error(cursorModelSwitchRefusal(base));
+  const effective = currentConfigValue(live, live.modelConfigId);
+  if (effective !== undefined && !isCursorModelAllowed(effective)) {
+    throw new Error(cursorModelRefusal(effective));
   }
 
   for (const [settingId, value] of Object.entries(settings)) {
@@ -457,7 +475,31 @@ async function setConfigOption(
   if (result?.configOptions) {
     live.configOptions = readConfigOptions(result.configOptions);
     live.modelConfigId = extractModelConfigId(result) || live.modelConfigId;
+  } else {
+    rememberConfigValue(live, configId, value);
   }
+}
+
+function currentConfigValue(live: Live, configId: string): string | undefined {
+  const value = live.configOptions.find(
+    (option) => option.id === configId,
+  )?.currentValue;
+  return value === undefined ? undefined : String(value);
+}
+
+/** Records a value Cursor accepted without echoing its options back. */
+function rememberConfigValue(
+  live: Live,
+  configId: string,
+  value: string | boolean,
+): void {
+  const index = live.configOptions.findIndex(
+    (option) => option.id === configId,
+  );
+  if (index < 0) return;
+  live.configOptions = live.configOptions.map((option, at) =>
+    at === index ? { ...option, currentValue: value } : option,
+  );
 }
 
 async function prompt(live: Live, input: SendTurnInput): Promise<void> {
@@ -586,6 +628,7 @@ function handleCursorTask(live: Live, params: unknown): void {
   const background =
     live.backgroundAgentTools.has(callId) ||
     (!!agentId && durationMs === undefined);
+  if (refuseCursorSubagentModel(live, stringField(task, "model"))) return;
   const title = cursorAgentTitle(task, undefined, live.agentTools.get(callId));
   live.agentTools.set(callId, title);
   if (background) live.backgroundAgentTools.add(callId);
@@ -735,6 +778,26 @@ async function handlePermission(live: Live, id: number, params: unknown) {
     .map((item) => asRecord(item)?.optionId)
     .filter((value): value is string => typeof value === "string");
 
+  // Refuse a subagent on a blocked model before Cursor launches it.
+  if (
+    refuseCursorSubagentModel(
+      live,
+      requestedSubagentModel(
+        tool.rawInput ?? tool.raw_input ?? tool.input ?? subject?.rawInput,
+      ),
+    )
+  ) {
+    const optionId = pickOption(optionIds, [
+      "reject-once",
+      "reject_once",
+      "reject-always",
+    ]);
+    await live.acp.respond(id, {
+      outcome: { outcome: "selected", optionId: optionId ?? "reject-once" },
+    });
+    return;
+  }
+
   if (live.planning) {
     const normalized = (preview?.kind ?? kind ?? "").toLowerCase();
     const readOnly = normalized === "read" || normalized === "search";
@@ -856,6 +919,11 @@ function handleSessionUpdate(live: Live, params: unknown) {
       live.taskListTools.has(callId) ||
       isCursorTaskListInput(rawInput, rawTitle);
     if (taskList) live.taskListTools.add(callId);
+    if (
+      agent &&
+      refuseCursorSubagentModel(live, requestedSubagentModel(rawInput))
+    )
+      return;
     const toolKind = agent ? "agent" : taskList ? "tasks" : reportedKind;
     const detail = toolDetail(update, tool);
     const preview = extractToolPreview(update, tool);
@@ -999,6 +1067,31 @@ function scheduleCursorSubagents(live: Live, delay: number): void {
   }, delay);
 }
 
+function requestedSubagentModel(rawInput: unknown): string | undefined {
+  const input = asRecord(rawInput);
+  return input ? stringField(input, "model") : undefined;
+}
+
+/**
+ * Stops the turn when a Cursor subagent asks for a model outside Composer and
+ * Grok. Returns true when the model is refused.
+ */
+function refuseCursorSubagentModel(
+  live: Live,
+  model: string | null | undefined,
+): boolean {
+  if (isCursorSubagentModelAllowed(model)) return false;
+  if (!live.subagentRefused) {
+    live.subagentRefused = true;
+    live.onEvent({
+      type: "session.error",
+      message: cursorModelRefusal(model ?? ""),
+    });
+    void cancelCursorTurn(live.threadId);
+  }
+  return true;
+}
+
 function refreshCursorSubagents(live: Live): Promise<void> {
   if (live.subagentRefresh) return live.subagentRefresh;
   if (live.muteUpdates || !live.agentTools.size) return Promise.resolve();
@@ -1014,14 +1107,7 @@ function refreshCursorSubagents(live: Live): Promise<void> {
       if (!live.agentTools.has(run.toolCallId)) continue;
       live.subagentRevisions[run.agentId] = run.revision;
       live.subagentRuns.set(run.toolCallId, run);
-      if (!isCursorSubagentModelAllowed(run.model)) {
-        live.onEvent({
-          type: "session.error",
-          message: cursorModelRefusal(run.model ?? ""),
-        });
-        void cancelCursorTurn(live.threadId);
-        return;
-      }
+      if (refuseCursorSubagentModel(live, run.model)) return;
       for (const event of cursorSubagentEvents(
         run,
         live.agentTools.get(run.toolCallId),

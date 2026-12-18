@@ -981,10 +981,22 @@ mod tests {
     }
     #[test]
     fn cursor_catalog_keeps_only_composer_and_grok() {
-        for id in ["composer-2.5", "grok-4.6", "cursor-grok-code", "composer-2[fast=true]"] {
+        for id in [
+            "composer-2.5",
+            "grok-4.6",
+            "cursor-grok-code",
+            "composer-2[fast=true]",
+        ] {
             assert!(super::cursor_model_allowed(id), "{id}");
         }
-        for id in ["gpt-5.4", "claude-sonnet-4-6", "gemini-3-pro", "auto", "groking", ""] {
+        for id in [
+            "gpt-5.4",
+            "claude-sonnet-4-6",
+            "gemini-3-pro",
+            "auto",
+            "groking",
+            "",
+        ] {
             assert!(!super::cursor_model_allowed(id), "{id}");
         }
     }

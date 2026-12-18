@@ -318,6 +318,13 @@ impl Protocol {
                 stdin,
             )
         } else {
+            if self.request.kind == Kind::Cursor {
+                if let Some(model) = cursor_current_model(&self.acp.setup) {
+                    if !crate::catalog::cursor_model_allowed(&model) {
+                        return Err(cursor_model_refusal(&model));
+                    }
+                }
+            }
             self.acp_send(
                 Stage::Prompt,
                 "session/prompt",
@@ -328,6 +335,13 @@ impl Protocol {
     }
     fn acp_options(&mut self, setup: &Value) -> Result<(), String> {
         let kind = self.request.kind;
+        if kind == Kind::Cursor {
+            if let Some(model) = self.request.model.as_deref() {
+                if !crate::catalog::cursor_model_allowed(model) {
+                    return Err(cursor_model_refusal(model));
+                }
+            }
+        }
         let settings = &self.request.settings;
         let planning = settings.plan || settings.access == AccessMode::ReadOnly;
         let mode = match kind {
@@ -605,6 +619,14 @@ impl Protocol {
                             json!({"sessionId":self.acp.session,"modelId":self.request.model}),
                             stdin,
                         );
+                    }
+                    // Both model methods refused: never prompt on whatever
+                    // model the session ran last.
+                    if method == "session/set_model" {
+                        return Err(format!(
+                            "Cursor did not confirm the switch to \"{}\", so MonoCode stopped the turn rather than let it run on another model.",
+                            self.acp.pending_params["modelId"].as_str().unwrap_or_default()
+                        ));
                     }
                     return self.acp_next(stdin);
                 }
@@ -890,6 +912,12 @@ impl Protocol {
             Stage::Configure => {
                 if result["configOptions"].is_array() {
                     self.acp.setup["configOptions"] = result["configOptions"].clone();
+                } else if self.request.kind == Kind::Cursor {
+                    remember_cursor_value(
+                        &mut self.acp.setup,
+                        self.acp.pending_method,
+                        &self.acp.pending_params,
+                    );
                 }
                 self.acp_next(stdin)?;
             }
@@ -1413,6 +1441,59 @@ pub(super) fn respond(
     )
 }
 
+fn cursor_model_refusal(model: &str) -> String {
+    format!(
+        "Cursor model \"{model}\" is blocked: MonoCode only runs Composer and Grok through Cursor, because other models are billed at API prices."
+    )
+}
+
+fn cursor_model_option(setup: &Value) -> Option<&Value> {
+    let options = setup["configOptions"].as_array()?;
+    options
+        .iter()
+        .find(|o| config_id(o) == "model")
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| o["category"] == "model" && config_id(o) != "provider")
+        })
+}
+
+/// The model a Cursor session will run the next prompt on, as last reported.
+fn cursor_current_model(setup: &Value) -> Option<String> {
+    cursor_model_option(setup)
+        .and_then(|option| option["currentValue"].as_str())
+        .or_else(|| setup["models"]["currentModelId"].as_str())
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
+
+/// Records a value Cursor accepted without echoing its options back.
+fn remember_cursor_value(setup: &mut Value, method: &str, params: &Value) {
+    let (config, value) = match method {
+        "session/set_model" => (
+            cursor_model_option(setup).map(|o| config_id(o).to_owned()),
+            params["modelId"].clone(),
+        ),
+        "session/set_config_option" => (
+            params["configId"].as_str().map(str::to_owned),
+            params["value"].clone(),
+        ),
+        _ => return,
+    };
+    if method == "session/set_model" {
+        setup["models"]["currentModelId"] = value.clone();
+    }
+    let Some(config) = config else { return };
+    if let Some(options) = setup["configOptions"].as_array_mut() {
+        for option in options {
+            if config_id(option) == config {
+                option["currentValue"] = value.clone();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,7 +1520,13 @@ mod tests {
             p.acp_session(&mut out).unwrap();
             let new = last(&mut out);
             assert_eq!(new["method"], "session/new");
-            let events = p.frame(json!({"id":new["id"],"result":{"sessionId":"s","models":{"currentModelId":"m"}}}),&mut out).unwrap();
+            // Cursor refuses to prompt on a model outside Composer and Grok.
+            let current = if kind == Kind::Cursor {
+                "composer-2"
+            } else {
+                "m"
+            };
+            let events = p.frame(json!({"id":new["id"],"result":{"sessionId":"s","models":{"currentModelId":current}}}),&mut out).unwrap();
             assert!(events.contains(&Event::SessionId("s".into())));
             loop {
                 let request = last(&mut out);
@@ -1631,7 +1718,7 @@ mod tests {
     #[test]
     fn controls_use_the_options_advertised_after_model_selection() {
         let mut p = protocol(Kind::Cursor);
-        p.request.model = Some("chosen".into());
+        p.request.model = Some("composer-2".into());
         p.request.settings.effort = Some("high".into());
         p.request
             .settings
@@ -1646,7 +1733,7 @@ mod tests {
         let new = last(&mut out);
         p.frame(json!({"id":new["id"],"result":{"sessionId":"s","configOptions":[{"id":"model","category":"model"}]}}),&mut out).unwrap();
         let select = last(&mut out);
-        assert_eq!(select["params"]["value"], "chosen");
+        assert_eq!(select["params"]["value"], "composer-2");
         p.frame(json!({"id":select["id"],"result":{"configOptions":[{"id":"effort","category":"thought_level"},{"id":"fast","type":"boolean"},{"id":"context"}]}}),&mut out).unwrap();
         let mut choices = Vec::new();
         loop {
@@ -1668,6 +1755,80 @@ mod tests {
         assert!(choices
             .iter()
             .any(|p| p["configId"] == "fast" && p["type"].is_null() && p["value"] == "false"));
+    }
+    fn cursor_session(
+        model: Option<&str>,
+        setup: Value,
+    ) -> (Protocol, Vec<u8>, Result<Vec<Event>, String>) {
+        let mut p = protocol(Kind::Cursor);
+        p.request.model = model.map(str::to_owned);
+        let mut out = Vec::new();
+        p.acp_session(&mut out).unwrap();
+        let new = last(&mut out);
+        let mut result = setup;
+        result["sessionId"] = json!("s");
+        let events = p.frame(json!({"id":new["id"],"result":result}), &mut out);
+        (p, out, events)
+    }
+    #[test]
+    fn cursor_refuses_a_blocked_model_before_prompting() {
+        let (_, _, events) = cursor_session(Some("claude-sonnet-4-6"), json!({}));
+        assert!(events.unwrap_err().contains("blocked"));
+    }
+    #[test]
+    fn cursor_refuses_a_resumed_session_left_on_a_blocked_model() {
+        let (_, _, events) = cursor_session(None, json!({"models":{"currentModelId":"gpt-5.4"}}));
+        assert!(events.unwrap_err().contains("gpt-5.4"));
+    }
+    #[test]
+    fn cursor_stops_when_both_model_methods_are_refused() {
+        let (mut p, mut out, events) = cursor_session(
+            Some("composer-2"),
+            json!({"configOptions":[{"id":"model","category":"model","currentValue":"claude-opus-5"}]}),
+        );
+        events.unwrap();
+        let select = last(&mut out);
+        assert_eq!(select["method"], "session/set_config_option");
+        p.frame(
+            json!({"id":select["id"],"error":{"message":"unsupported"}}),
+            &mut out,
+        )
+        .unwrap();
+        let fallback = last(&mut out);
+        assert_eq!(fallback["method"], "session/set_model");
+        let error = p
+            .frame(
+                json!({"id":fallback["id"],"error":{"message":"unsupported"}}),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(error.contains("did not confirm"));
+        assert!(out.is_empty());
+    }
+    #[test]
+    fn cursor_prompts_once_the_fallback_switch_is_confirmed() {
+        let (mut p, mut out, events) = cursor_session(
+            Some("composer-2"),
+            json!({"configOptions":[{"id":"model","category":"model","currentValue":"claude-opus-5"}]}),
+        );
+        events.unwrap();
+        let select = last(&mut out);
+        p.frame(
+            json!({"id":select["id"],"error":{"message":"unsupported"}}),
+            &mut out,
+        )
+        .unwrap();
+        let fallback = last(&mut out);
+        p.frame(json!({"id":fallback["id"],"result":{}}), &mut out)
+            .unwrap();
+        loop {
+            let request = last(&mut out);
+            if request["method"] == "session/prompt" {
+                break;
+            }
+            p.frame(json!({"id":request["id"],"result":{}}), &mut out)
+                .unwrap();
+        }
     }
     #[test]
     fn cursor_planning_denies_execution_without_requiring_a_session_mode() {

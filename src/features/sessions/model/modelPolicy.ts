@@ -56,6 +56,10 @@ export function cursorModelRefusal(model: string): string {
   return `Cursor model "${cursorSlug(model)}" is blocked: Monocode only runs Composer and Grok through Cursor, because other models are billed at API prices.`;
 }
 
+export function cursorModelSwitchRefusal(model: string): string {
+  return `Cursor did not confirm the switch to "${cursorSlug(model)}", so Monocode stopped the turn rather than let it run on another model.`;
+}
+
 /**
  * Sent ahead of the first prompt of every Cursor session so that Cursor's own
  * subagents stay on included models.

@@ -641,3 +641,140 @@ describe("cursor background subagents", () => {
     expect(agentEvents(events).at(-1)).toMatchObject({ status: "completed" });
   });
 });
+
+function fail(id: number, message: string) {
+  onLine!(
+    JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } }),
+  );
+}
+
+function blockedErrors(events: HarnessEvent[]) {
+  return events.filter(
+    (event) => event.type === "session.error" && /blocked/.test(event.message),
+  );
+}
+
+describe("cursor model policy", () => {
+  it("never prompts when Cursor refuses both ways to switch the model", async () => {
+    const turn = sendCursorTurn({
+      sessionId: "cursor-live",
+      cwd: "/repo",
+      model: "cursor:composer-2.5",
+      modelSettings: {},
+      runtimeMode: "supervised",
+      text: "explore the codebase",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    const settled = turn.then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+    await waitFor(() => !!outboundRequest("initialize"), "initialize");
+    reply(outboundRequest("initialize")!.id as number, {});
+    await waitFor(() => !!outboundRequest("authenticate"), "authenticate");
+    reply(outboundRequest("authenticate")!.id as number, {});
+    await waitFor(() => !!outboundRequest("session/new"), "session/new");
+    // A resumed session still on a model Monocode does not allow.
+    reply(outboundRequest("session/new")!.id as number, {
+      sessionId: "cursor_1",
+      configOptions: [
+        { id: "model", category: "model", currentValue: "claude-opus-5" },
+      ],
+    });
+    await waitFor(
+      () => !!outboundRequest("session/set_config_option"),
+      "set_config_option",
+    );
+    fail(outboundRequest("session/set_config_option")!.id as number, "no");
+    await waitFor(() => !!outboundRequest("session/set_model"), "set_model");
+    fail(outboundRequest("session/set_model")!.id as number, "no");
+
+    expect(await settled).toMatch(/did not confirm/);
+    expect(outboundRequest("session/prompt")).toBeUndefined();
+  });
+
+  it("stops the turn when a subagent starts on a blocked model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    notify("session/update", {
+      sessionId: "cursor_1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_agent",
+        title: "Task: Explore auth",
+        kind: "other",
+        status: "pending",
+        rawInput: {
+          _toolName: "task",
+          description: "Explore auth",
+          model: "claude-opus-5",
+        },
+      },
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    expect(agentEvents(events)).toHaveLength(0);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("rejects the permission for a subagent on a blocked model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    request(77, "session/request_permission", {
+      sessionId: "cursor_1",
+      toolCall: {
+        toolCallId: "call_agent",
+        kind: "other",
+        rawInput: { _toolName: "task", model: "gpt-5.4" },
+      },
+      options: [{ optionId: "allow-once" }, { optionId: "reject-once" }],
+    });
+    await waitFor(
+      () => parse().some((message) => message.id === 77 && "result" in message),
+      "permission response",
+    );
+    const response = parse().find((message) => message.id === 77)!;
+    expect(response.result).toEqual({
+      outcome: { outcome: "selected", optionId: "reject-once" },
+    });
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("stops the turn when Cursor's task event names a blocked model", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    emitAgentStart();
+    request(99, "cursor/task", {
+      toolCallId: "call_agent",
+      description: "Explore auth",
+      agentId: "child_1",
+      model: "gemini-3-pro",
+    });
+    await waitFor(
+      () => parse().some((message) => message.method === "session/cancel"),
+      "session/cancel",
+    );
+    expect(blockedErrors(events)).toHaveLength(1);
+    reply(promptId, { stopReason: "cancelled" });
+    await turn.catch(() => undefined);
+  });
+
+  it("lets a subagent on Grok or an inherited model run", async () => {
+    const { events, promptId, turn } = await startTurn("cursor-live");
+    request(99, "cursor/task", {
+      toolCallId: "call_agent",
+      description: "Explore auth",
+      agentId: "child_1",
+      model: "grok-4.6",
+    });
+    emitAgentStart();
+    reply(promptId, { stopReason: "end_turn" });
+    await turn;
+    expect(blockedErrors(events)).toHaveLength(0);
+    expect(parse().some((m) => m.method === "session/cancel")).toBe(false);
+  });
+});
