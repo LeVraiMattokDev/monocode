@@ -48,6 +48,9 @@ pub(crate) fn write_access(access: &Access) -> Result<PathBuf, String> {
     {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
+        // Unix: owner-only. Windows: the file inherits its folder's access
+        // list, which in the user profile is the user, SYSTEM and admins
+        // (docs/external-assistants.md says so).
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

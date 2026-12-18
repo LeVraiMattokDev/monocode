@@ -29,10 +29,20 @@ send follow-ups, stop or archive a thread, and file threads into folders.
 holds no state: each tool call is forwarded to the running app over the local
 loopback port that `/operator` uses. While access is on, the app writes that
 port and a per-launch token to `~/.monocode/mcp-access.json`
-(`%USERPROFILE%\.monocode\mcp-access.json` on Windows), readable only by your
-account. The token changes every time MonoCode starts and the file is removed
-when you switch access off or quit. Set `MONOCODE_MCP_ACCESS_FILE` to use
-another location.
+(`%USERPROFILE%\.monocode\mcp-access.json` on Windows). The token changes
+every time MonoCode starts and the file is removed when you switch access off
+or quit.
+
+Who can read the file depends on the platform:
+
+- macOS and Linux: MonoCode creates it readable only by your account (mode
+  `0600`).
+- Windows: the file takes the permissions of its folder. In your user profile
+  that is your account, SYSTEM and administrators, the same as your other
+  profile files; MonoCode does not set its own access list.
+
+Set `MONOCODE_MCP_ACCESS_FILE` to use another location, in a folder that only
+your account can read.
 
 MonoCode must be running for the tools to work; otherwise they return a
 message asking to open it.
