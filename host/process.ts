@@ -6,13 +6,15 @@ import {
   mkdir,
   open,
   readFile,
+  readdir,
   realpath,
   readlink,
+  rename,
   rm,
   stat,
   utimes,
 } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -309,28 +311,52 @@ async function spawnableNative(entry: string, cache: string): Promise<string> {
     await utimes(twin, source.atime, source.mtime);
   };
   const name = `${basename(entry)}.monocode.exe`;
-  const digest = createHash("sha256").update(entry).digest("hex").slice(0, 16);
+  const hash = (text: string) =>
+    createHash("sha256").update(text).digest("hex").slice(0, 16);
+  // In the host's folder every build of the entry has its own name: a copy
+  // that is still running cannot be replaced on Windows, and never has to be.
+  const builds = join(cache, hash(entry));
+  const build = hash(`${source.size}:${source.mtimeMs}`);
   const places: [string, ((twin: string) => Promise<void>)[]][] = [
     [join(dirname(entry), name), [(twin) => link(entry, twin), copy]],
-    [join(cache, digest, name), [copy]],
+    [join(builds, build, name), [copy]],
   ];
   let failure: unknown;
   for (const [twin, makers] of places) {
     if (await current(twin)) return twin;
     for (const make of makers) {
+      // Built under a private name and moved into place in one step, so two
+      // turns starting together never see, or run, a half-written file.
+      const draft = `${twin}.${process.pid}.${randomUUID()}.tmp`;
       try {
         await mkdir(dirname(twin), { recursive: true });
-        await rm(twin, { force: true });
-        await make(twin);
-        if (await current(twin)) return twin;
+        await make(draft);
+        await rename(draft, twin);
+        if (await current(twin)) {
+          if (twin.startsWith(builds)) void dropOtherBuilds(builds, build);
+          return twin;
+        }
       } catch (error) {
         failure = error;
+        await rm(draft, { force: true }).catch(() => undefined);
+        // Another turn may have put the same twin there meanwhile.
+        if (await current(twin)) return twin;
       }
     }
   }
   throw new Error(
     `Cannot prepare ${entry} to run on Windows: ${failure instanceof Error ? failure.message : String(failure)}`,
   );
+}
+
+/** Removes copies of earlier builds; one still running stays until later. */
+async function dropOtherBuilds(builds: string, keep: string): Promise<void> {
+  for (const other of await readdir(builds).catch(() => [])) {
+    if (other === keep) continue;
+    await rm(join(builds, other), { recursive: true, force: true }).catch(
+      () => undefined,
+    );
+  }
 }
 
 export async function providerLaunch(

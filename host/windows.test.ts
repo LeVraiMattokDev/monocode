@@ -200,6 +200,20 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(readFileSync(updated.command, "utf8")).toBe(
         "MZ\x90\x00updated-build",
       );
+      // Under a new name: the earlier copy may still be running, and
+      // Windows would refuse to replace it.
+      expect(updated.command).not.toBe(launch.command);
+      // Turns that start together all get the finished file.
+      rmSync(cache, { recursive: true, force: true });
+      const together = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          providerLaunch(shim, [], "win32", cache),
+        ),
+      );
+      expect(new Set(together.map((entry) => entry.command)).size).toBe(1);
+      expect(readFileSync(together[0]!.command, "utf8")).toBe(
+        "MZ\x90\x00updated-build",
+      );
     } finally {
       chmodSync(join(root, "bin"), 0o755);
     }
