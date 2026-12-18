@@ -6,7 +6,7 @@ Follow each provider’s linked installation guide for platform requirements and
 
 - [Claude Code](https://claude.com/product/claude-code) - `claude auth login`
 - [Codex](https://developers.openai.com/codex/cli) - `codex login`
-- [Cursor CLI](https://cursor.com/cli) - `agent login`
+- [Cursor CLI](https://cursor.com/cli) - `agent login`. MonoCode only runs Cursor's Composer and Grok models, subagents included: Claude, GPT and Gemini models picked through Cursor are billed at API prices, so they are hidden from the picker and a Cursor turn stops if a subagent switches to one.
 - [Grok Build](https://docs.x.ai/build/overview) - `curl -fsSL https://x.ai/cli/install.sh | bash` then `grok login`
 - [OpenCode](https://opencode.ai) - `opencode auth login`
 - [Antigravity](https://antigravity.google/docs/cli-install) (macOS/Linux) - `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once to sign in

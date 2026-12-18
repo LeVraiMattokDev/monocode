@@ -1,4 +1,10 @@
 import { TurnNotReadyError } from "../../core/types";
+import {
+  CURSOR_SUBAGENT_POLICY,
+  cursorModelRefusal,
+  isCursorModelAllowed,
+  isCursorSubagentModelAllowed,
+} from "../../../../features/sessions/model/modelPolicy";
 import { nativeModelId } from "../../../../features/sessions/model/models";
 import { AcpSubagents } from "../../core/acpSubagents";
 import type { RuntimeMode } from "../../../../features/sessions/model/session";
@@ -99,6 +105,10 @@ type Live = {
   subagentRefresh?: Promise<void>;
   promptActive: boolean;
   turns: Promise<void>;
+  /** Monocode thread id, used to stop a turn that breaks the model policy. */
+  threadId: string;
+  /** The model policy was sent ahead of a prompt in this ACP session. */
+  policySent: boolean;
 };
 
 type Resume = {
@@ -380,6 +390,8 @@ async function ensureLive(input: SendTurnInput): Promise<Live> {
       subagentFinalPolls: 0,
       promptActive: false,
       turns: Promise.resolve(),
+      threadId: input.sessionId,
+      policySent: false,
     };
     liveRef.current = live;
     liveByThread.set(input.sessionId, live);
@@ -405,6 +417,7 @@ async function applyModelSelection(
   input: SendTurnInput,
 ): Promise<void> {
   const base = nativeModelId(input.model);
+  if (!isCursorModelAllowed(base)) throw new Error(cursorModelRefusal(base));
   const settings = input.modelSettings ?? {};
 
   try {
@@ -451,6 +464,10 @@ async function prompt(live: Live, input: SendTurnInput): Promise<void> {
   try {
     const blocks = promptBlocks(input.text, input.attachments);
     if (blocks.length === 0) return;
+    if (!live.policySent) {
+      blocks.unshift({ type: "text", text: CURSOR_SUBAGENT_POLICY });
+      live.policySent = true;
+    }
     live.agentTools.clear();
     retireCursorSubagentPolling(live);
     live.subagentRuns.clear();
@@ -997,6 +1014,14 @@ function refreshCursorSubagents(live: Live): Promise<void> {
       if (!live.agentTools.has(run.toolCallId)) continue;
       live.subagentRevisions[run.agentId] = run.revision;
       live.subagentRuns.set(run.toolCallId, run);
+      if (!isCursorSubagentModelAllowed(run.model)) {
+        live.onEvent({
+          type: "session.error",
+          message: cursorModelRefusal(run.model ?? ""),
+        });
+        void cancelCursorTurn(live.threadId);
+        return;
+      }
       for (const event of cursorSubagentEvents(
         run,
         live.agentTools.get(run.toolCallId),

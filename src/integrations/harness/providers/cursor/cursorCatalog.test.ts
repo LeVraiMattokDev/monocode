@@ -94,22 +94,41 @@ describe("Cursor catalog discovery", () => {
     expect(mocks.killChild).toHaveBeenCalledWith(probeId);
   });
 
+  it("keeps only Composer and Grok models from Cursor's catalog", async () => {
+    responses["cursor/list_available_models"] = {
+      result: {
+        models: [
+          { value: "composer-2.5", name: "Composer 2.5" },
+          { value: "gpt-5.4", name: "GPT-5.4" },
+          { value: "claude-sonnet-4-6", name: "Sonnet 4.6" },
+          { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+          { value: "grok-4.6", name: "Grok 4.6" },
+          { value: "auto", name: "Auto" },
+        ],
+      },
+    };
+
+    const models = await discoverCursorModels("/workspace");
+
+    expect(models.map((model) => model.nativeId)).toEqual(["composer-2.5", "grok-4.6"]);
+  });
+
   it("still discovers models from session setup without an authentication request", async () => {
     responses["cursor/list_available_models"] = { result: { models: [] } };
     responses["session/new"] = {
       result: {
         models: {
-          availableModels: [{ modelId: "gpt-test", name: "GPT Test" }],
+          availableModels: [{ modelId: "grok-test", name: "Grok Test" }],
         },
       },
     };
 
     expect(await discoverCursorModels("/workspace")).toEqual([
       {
-        id: "cursor:gpt-test",
+        id: "cursor:grok-test",
         harness: "cursor",
-        name: "GPT Test",
-        nativeId: "gpt-test",
+        name: "Grok Test",
+        nativeId: "grok-test",
       },
     ]);
     expect(sent.map((request) => request.method)).toEqual([
@@ -125,17 +144,17 @@ describe("Cursor catalog discovery", () => {
       error: { code: -32000, message: "Authentication required" },
     };
     mocks.execChild.mockResolvedValue(
-      "gpt-test-low - GPT Test Low\ngpt-test-high - GPT Test High\n",
+      "grok-test-low - Grok Test Low\ngrok-test-high - Grok Test High\n",
     );
 
     expect(await discoverCursorModels("/workspace")).toMatchObject([
       {
-        id: "cursor:gpt-test",
-        name: "GPT Test",
-        nativeId: "gpt-test",
+        id: "cursor:grok-test",
+        name: "Grok Test",
+        nativeId: "grok-test",
         settings: [
           {
-            id: "reasoning",
+            id: "effort",
             options: [
               { value: "low", label: "Low" },
               { value: "high", label: "High" },

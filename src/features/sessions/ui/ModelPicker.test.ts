@@ -493,33 +493,33 @@ describe("model picker", () => {
   it("names the source of same-name favorites from different providers", () => {
     setHarnessModels("cursor", [
       {
-        id: "cursor:auto",
+        id: "cursor:composer-2.5",
         harness: "cursor",
-        name: "Auto",
-        nativeId: "auto",
+        name: "Composer 2.5",
+        nativeId: "composer-2.5",
       },
       {
-        id: "cursor:muse-spark-1.3",
+        id: "cursor:grok-4.6",
         harness: "cursor",
-        name: "Muse Spark 1.3",
-        nativeId: "muse-spark-1.3",
+        name: "Grok 4.6",
+        nativeId: "grok-4.6",
       },
     ]);
     setHarnessModels("opencode", [
       {
-        id: "opencode:opencode-go/muse-spark-1.3",
+        id: "opencode:opencode-go/grok-4.6",
         harness: "opencode",
-        name: "Muse Spark 1.3",
-        nativeId: "opencode-go/muse-spark-1.3",
+        name: "Grok 4.6",
+        nativeId: "opencode-go/grok-4.6",
         provider: { id: "opencode-go", name: "OpenCode Go" },
       },
     ]);
     localStorage.setItem(
       "monocode.favoriteModels",
       JSON.stringify([
-        "cursor:auto",
-        "cursor:muse-spark-1.3",
-        "opencode:opencode-go/muse-spark-1.3",
+        "cursor:composer-2.5",
+        "cursor:grok-4.6",
+        "opencode:opencode-go/grok-4.6",
       ]),
     );
 
@@ -527,7 +527,7 @@ describe("model picker", () => {
       root.render(
         createElement(ModelPicker, {
           harness: "cursor",
-          model: "cursor:auto",
+          model: "cursor:composer-2.5",
           values: {},
           onChange: vi.fn(),
           onSettingsChange: vi.fn(),
@@ -552,9 +552,9 @@ describe("model picker", () => {
       (option) => option.getAttribute("aria-label"),
     );
     expect(options).toEqual([
-      "Auto, Cursor",
-      "Muse Spark 1.3, Cursor",
-      "Muse Spark 1.3, OpenCode Go",
+      "Composer 2.5, Cursor",
+      "Grok 4.6, Cursor",
+      "Grok 4.6, OpenCode Go",
     ]);
   });
 
@@ -864,7 +864,7 @@ describe("model picker", () => {
     },
     {
       harness: "cursor" as const,
-      modelId: "cursor:gpt-5",
+      modelId: "cursor:grok-5",
       settingId: "effort",
       settingLabel: "Effort",
       values: { effort: "high" },
@@ -1156,16 +1156,16 @@ describe("model picker", () => {
   it("picks the highlighted model on Enter even when focus sits on another row", () => {
     setHarnessModels("cursor", [
       {
-        id: "cursor:first",
+        id: "cursor:composer-first",
         harness: "cursor",
         name: "First",
-        nativeId: "first",
+        nativeId: "composer-first",
       },
       {
-        id: "cursor:second",
+        id: "cursor:grok-second",
         harness: "cursor",
         name: "Second",
-        nativeId: "second",
+        nativeId: "grok-second",
       },
     ]);
     const onChange = vi.fn();
@@ -1173,7 +1173,7 @@ describe("model picker", () => {
       root.render(
         createElement(ModelPicker, {
           harness: "cursor",
-          model: "cursor:first",
+          model: "cursor:composer-first",
           values: {},
           hideSettings: true,
           onChange,
@@ -1195,7 +1195,7 @@ describe("model picker", () => {
     keyDown(options[0], "ArrowDown");
     keyDown(options[0], "Enter");
     expect(onChange).toHaveBeenCalledTimes(1);
-    expect(onChange).toHaveBeenCalledWith("cursor", "cursor:second");
+    expect(onChange).toHaveBeenCalledWith("cursor", "cursor:grok-second");
   });
 
   it("leaves favorite toggles to native activation on Enter", () => {
