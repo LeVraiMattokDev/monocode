@@ -1,12 +1,18 @@
 import { createReadStream } from "node:fs";
 import {
   access,
+  copyFile,
+  link,
+  mkdir,
   open,
   readFile,
   realpath,
   readlink,
+  rm,
   stat,
+  utimes,
 } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -274,17 +280,72 @@ async function isNativeEntry(entry: string): Promise<boolean> {
   }
 }
 
+/**
+ * Windows starts a program only under an executable extension: asked for
+ * `bin/claude`, Node tries `bin/claude.com` and `bin/claude.exe` and never the
+ * file itself. A native entry without `.exe`/`.com` therefore runs through a
+ * twin that has one: a hard link beside it, so the program still finds the
+ * files shipped next to it, or a copy when the package folder is read-only.
+ */
+async function spawnableNative(entry: string, cache: string): Promise<string> {
+  if ([".exe", ".com"].includes(extname(entry).toLowerCase())) return entry;
+  const source = await stat(entry);
+  const current = async (twin: string) => {
+    try {
+      const found = await stat(twin);
+      // A hard link shares both; a copy is stamped with them below. Either
+      // way a package update, which replaces the entry, shows up here.
+      return (
+        found.isFile() &&
+        found.size === source.size &&
+        Math.abs(found.mtimeMs - source.mtimeMs) < 2
+      );
+    } catch {
+      return false;
+    }
+  };
+  const copy = async (twin: string) => {
+    await copyFile(entry, twin);
+    await utimes(twin, source.atime, source.mtime);
+  };
+  const name = `${basename(entry)}.monocode.exe`;
+  const digest = createHash("sha256").update(entry).digest("hex").slice(0, 16);
+  const places: [string, ((twin: string) => Promise<void>)[]][] = [
+    [join(dirname(entry), name), [(twin) => link(entry, twin), copy]],
+    [join(cache, digest, name), [copy]],
+  ];
+  let failure: unknown;
+  for (const [twin, makers] of places) {
+    if (await current(twin)) return twin;
+    for (const make of makers) {
+      try {
+        await mkdir(dirname(twin), { recursive: true });
+        await rm(twin, { force: true });
+        await make(twin);
+        if (await current(twin)) return twin;
+      } catch (error) {
+        failure = error;
+      }
+    }
+  }
+  throw new Error(
+    `Cannot prepare ${entry} to run on Windows: ${failure instanceof Error ? failure.message : String(failure)}`,
+  );
+}
+
 export async function providerLaunch(
   command: string,
   args: string[],
   platform = process.platform,
+  launcherCache = join(homedir(), ".monocode-host", "launchers"),
 ): Promise<{ command: string; args: string[] }> {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
     const provider = basename(command, extname(command)).toLowerCase();
     const entry = await npmEntry(dirname(command), provider);
     // Packages may ship a native binary (Claude Code declares
     // bin/claude.exe); only scripts go through Node.
-    if (await isNativeEntry(entry)) return { command: entry, args };
+    if (await isNativeEntry(entry))
+      return { command: await spawnableNative(entry, launcherCache), args };
     return { command: process.execPath, args: [entry, ...args] };
   }
   if (/\.(cjs|mjs|js)$/i.test(command))
