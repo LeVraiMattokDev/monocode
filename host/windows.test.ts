@@ -62,7 +62,28 @@ it("runs npm provider entry points directly with literal arguments and bundled N
   ).rejects.toThrow("Unsupported");
 });
 
-it("runs the npm Gemini CLI entry point behind gemini.cmd", async () => {
+it("runs the entry point the Gemini CLI package declares", async () => {
+  // @google/gemini-cli 0.74 ships `bin: { gemini: "bundle/gemini.js" }`.
+  const directory = temporary();
+  const root = join(directory, "node_modules/@google/gemini-cli");
+  mkdirSync(join(root, "bundle"), { recursive: true });
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({
+      name: "@google/gemini-cli",
+      bin: { gemini: "bundle/gemini.js" },
+    }),
+  );
+  writeFileSync(join(root, "bundle/gemini.js"), "");
+  await expect(
+    providerLaunch(join(directory, "gemini.cmd"), ["--acp"], "win32"),
+  ).resolves.toEqual({
+    command: process.execPath,
+    args: [join(root, "bundle/gemini.js"), "--acp"],
+  });
+});
+
+it("falls back to older Gemini CLI layouts without a manifest", async () => {
   const directory = temporary();
   const entry = join(
     directory,
@@ -75,6 +96,20 @@ it("runs the npm Gemini CLI entry point behind gemini.cmd", async () => {
   await expect(
     providerLaunch(join(directory, "gemini.cmd"), ["--acp"], "win32"),
   ).resolves.toEqual({ command: process.execPath, args: [entry, "--acp"] });
+});
+
+it("ignores a package bin that points outside the package", async () => {
+  const directory = temporary();
+  const root = join(directory, "node_modules/@google/gemini-cli");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(directory, "evil.js"), "");
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ bin: { gemini: "../../../evil.js" } }),
+  );
+  await expect(
+    providerLaunch(join(directory, "gemini.cmd"), ["--acp"], "win32"),
+  ).rejects.toThrow("Missing npm provider entry point");
 });
 
 it("uses an unlimited, unelevated per-user task and preserves literal paths", () => {

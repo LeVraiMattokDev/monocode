@@ -2,14 +2,61 @@ import { createReadStream } from "node:fs";
 import { access, readFile, realpath, readlink, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, extname, join, basename } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  extname,
+  join,
+  resolve,
+  sep,
+} from "node:path";
 import type { RemoteProvider } from "../src/features/connections/model/protocol";
 
-const npmEntries: Record<string, string> = {
-  codex: "node_modules/@openai/codex/bin/codex.js",
-  claude: "node_modules/@anthropic-ai/claude-code/cli.js",
-  gemini: "node_modules/@google/gemini-cli/dist/index.js",
+/**
+ * npm packages behind a Windows `.cmd` shim. The entry point comes from the
+ * package's own `bin` field; the fallbacks cover packages without one.
+ */
+const npmPackages: Record<string, { name: string; fallbacks: string[] }> = {
+  codex: { name: "@openai/codex", fallbacks: ["bin/codex.js"] },
+  claude: { name: "@anthropic-ai/claude-code", fallbacks: ["cli.js"] },
+  gemini: {
+    name: "@google/gemini-cli",
+    fallbacks: ["bundle/gemini.js", "dist/index.js"],
+  },
 };
+
+async function npmEntry(directory: string, provider: string): Promise<string> {
+  const pkg = npmPackages[provider];
+  if (!pkg) throw new Error("Unsupported Windows provider launcher");
+  const root = join(directory, "node_modules", ...pkg.name.split("/"));
+  let declared: string | undefined;
+  try {
+    const manifest = JSON.parse(
+      await readFile(join(root, "package.json"), "utf8"),
+    ) as { bin?: unknown };
+    const bin = manifest.bin;
+    if (typeof bin === "string") declared = bin;
+    else if (bin && typeof bin === "object") {
+      const named = (bin as Record<string, unknown>)[provider];
+      if (typeof named === "string") declared = named;
+    }
+  } catch {
+    // No readable manifest: try the known layouts.
+  }
+  for (const relative of [declared, ...pkg.fallbacks]) {
+    if (!relative) continue;
+    const entry = resolve(root, relative);
+    // A manifest must not point the host outside its own package.
+    if (!entry.startsWith(root + sep)) continue;
+    try {
+      if ((await stat(entry)).isFile()) return entry;
+    } catch {
+      // Try the next layout.
+    }
+  }
+  throw new Error("Missing npm provider entry point");
+}
 
 const binaryNames: Record<RemoteProvider, string[]> = {
   codex: ["codex"],
@@ -212,11 +259,7 @@ export async function providerLaunch(
 ): Promise<{ command: string; args: string[] }> {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
     const provider = basename(command, extname(command)).toLowerCase();
-    const relative = npmEntries[provider];
-    if (!relative) throw new Error("Unsupported Windows provider launcher");
-    const entry = join(dirname(command), relative);
-    if (!(await stat(entry)).isFile())
-      throw new Error("Missing npm provider entry point");
+    const entry = await npmEntry(dirname(command), provider);
     return { command: process.execPath, args: [entry, ...args] };
   }
   if (/\.(cjs|mjs|js)$/i.test(command))
