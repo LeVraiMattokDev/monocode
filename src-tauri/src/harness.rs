@@ -877,6 +877,19 @@ pub fn harness_resolve_devin() -> Result<CursorBinary, String> {
         })
 }
 
+/// Resolve Google's Gemini CLI (`gemini`, `gemini.cmd` from npm on Windows).
+#[tauri::command(async)]
+pub fn harness_resolve_gemini() -> Result<CursorBinary, String> {
+    resolve_gemini()
+        .map(|path| CursorBinary {
+            path: path.to_string_lossy().into_owned(),
+        })
+        .ok_or_else(|| {
+            "Gemini CLI not found. Install it with `npm install -g @google/gemini-cli`, run `gemini` once to sign in (or set GEMINI_API_KEY), then retry."
+                .into()
+        })
+}
+
 /// Antigravity's ACP server is separate from the interactive agy CLI.
 #[tauri::command(async)]
 pub fn harness_resolve_antigravity() -> Result<AntigravityBinary, String> {
@@ -1840,6 +1853,7 @@ fn is_harness_argv_token(part: &str) -> bool {
             | "fx"
             | "hermes"
             | "devin"
+            | "gemini"
             | "agy_acp_server.par"
             | "pi"
             | "worker-server"
@@ -2081,6 +2095,7 @@ fn resolve_harness_binary_default(provider: &str) -> Option<PathBuf> {
         "hermes" => resolve_hermes(),
         "antigravity" => resolve_antigravity(),
         "devin" => resolve_devin(),
+        "gemini" => resolve_gemini(),
         _ => None,
     }
 }
@@ -2127,6 +2142,7 @@ fn resolve_harness_binary_override(provider: &str, binary_path: &str) -> Result<
         "hermes" => &["hermes"],
         "antigravity" => &["agy_acp_server.par"],
         "devin" => &["devin"],
+        "gemini" => &["gemini"],
         _ => {
             return Err(format!(
                 "Unsupported configured harness provider: {provider}"
@@ -2200,6 +2216,8 @@ fn validate_harness_binary_version(provider: &str, path: &Path) -> Result<(), St
         "codex" => lower.contains("codex"),
         "hermes" => lower.contains("hermes"),
         "devin" => lower.contains("devin"),
+        // `gemini --version` prints a bare semver with no product name.
+        "gemini" => true,
         _ => true,
     };
     if has_version && provider_marker {
@@ -2513,6 +2531,35 @@ fn resolve_devin() -> Option<PathBuf> {
     candidates.push(PathBuf::from("/usr/local/bin/devin"));
     candidates.push(PathBuf::from("/usr/bin/devin"));
     if let Some(from_shell) = which_via_login_shell("devin") {
+        candidates.push(from_shell);
+    }
+
+    first_binary(candidates)
+}
+
+/// npm is the documented install, so mirror Pi: per-user npm prefixes first,
+/// then system dirs, then the login PATH (which also holds `%APPDATA%\npm`
+/// on Windows, where `existing_binary` picks up the `gemini.cmd` shim).
+fn resolve_gemini() -> Option<PathBuf> {
+    let home = dirs_home().map(PathBuf::from);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(home) = &home {
+        candidates.push(home.join(".local/bin/gemini"));
+        candidates.push(home.join(".npm-global/bin/gemini"));
+        candidates.push(home.join(".bun/bin/gemini"));
+        candidates.push(home.join("n/bin/gemini"));
+    }
+    #[cfg(windows)]
+    if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        candidates.push(app_data.join("npm/gemini"));
+    }
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from("/opt/homebrew/bin/gemini"));
+    candidates.push(PathBuf::from("/usr/local/bin/gemini"));
+    candidates.push(PathBuf::from("/usr/bin/gemini"));
+    candidates.push(PathBuf::from("/snap/bin/gemini"));
+    if let Some(from_shell) = which_via_login_shell("gemini") {
         candidates.push(from_shell);
     }
 
@@ -3011,6 +3058,9 @@ fn prepare_child(cmd: &mut Command, command: &str) {
     if command_basename(command) == "grok" {
         apply_grok_env(cmd);
     }
+    if command_basename(command) == "gemini" {
+        apply_gemini_env(cmd);
+    }
     isolate_child(cmd);
 }
 
@@ -3032,6 +3082,29 @@ fn apply_fx_env(cmd: &mut Command) {
             cmd.env(key, value);
         }
     }
+}
+
+/// A Finder launch never sees keys exported in the shell profile, so forward
+/// the ones Gemini CLI reads. NO_BROWSER keeps a stale Google login from
+/// opening a browser for a catalog probe or a background session; signing in
+/// stays with `gemini` in a terminal.
+fn apply_gemini_env(cmd: &mut Command) {
+    for key in [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ] {
+        if std::env::var_os(key).is_some() {
+            continue;
+        }
+        if let Some(value) = login_shell_env(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("NO_BROWSER", "true");
 }
 
 fn apply_grok_env(cmd: &mut Command) {
@@ -3584,6 +3657,39 @@ mod tests {
         assert!(resolve_mcp_binary("claude", paths.get("codex").map(String::as_str)).is_err());
         assert!(resolve_mcp_binary("pi", paths.get("claude").map(String::as_str)).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_gemini_accepts_a_bare_semver_and_only_its_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("monocode-configured-gemini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gemini = dir.join("gemini");
+        let other = dir.join("gemini-nightly");
+        let silent = dir.join("silent");
+        std::fs::create_dir_all(&silent).unwrap();
+        let broken = silent.join("gemini");
+        for (path, script) in [
+            (&gemini, &b"#!/bin/sh\necho '0.21.0'\n"[..]),
+            (&other, &b"#!/bin/sh\necho '0.21.0'\n"[..]),
+            (&broken, &b"#!/bin/sh\necho 'not a version'\n"[..]),
+        ] {
+            std::fs::write(path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            resolve_harness_binary_override("gemini", &gemini.to_string_lossy()),
+            Ok(gemini.clone())
+        );
+        assert!(resolve_harness_binary_override("gemini", &other.to_string_lossy()).is_err());
+        assert!(resolve_harness_binary_override("gemini", &broken.to_string_lossy()).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -4180,6 +4286,15 @@ mod windows_binary_tests {
             Some(&shim_path)
         ));
 
+        // npm installs Gemini CLI as `gemini.cmd` in %APPDATA%\npm.
+        let gemini = dir.join("gemini.cmd");
+        std::fs::write(&gemini, b"@echo off\r\necho 0.21.0\r\n").unwrap();
+        let gemini_path = gemini.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_harness_binary_override("gemini", &gemini_path),
+            Ok(gemini.clone())
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -4290,6 +4405,9 @@ mod reap_logic_tests {
         assert!(looks_like_harness_argv("/Users/n/.local/bin/claude --help"));
         assert!(looks_like_harness_argv("/Users/n/.local/bin/hermes acp"));
         assert!(looks_like_harness_argv("/Users/n/.local/bin/devin acp"));
+        assert!(looks_like_harness_argv(
+            "/opt/homebrew/bin/node /opt/homebrew/bin/gemini --acp"
+        ));
         assert!(!looks_like_harness_argv("tmux new -s work"));
         assert!(!looks_like_harness_argv("npm start"));
         assert!(!looks_like_harness_argv(
