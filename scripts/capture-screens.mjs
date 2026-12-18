@@ -31,6 +31,14 @@ const scenarios = JSON.parse(process.env.SCREENS_SCENARIOS ?? "null") ?? [
   },
   { name: "light", query: "ls.colorScheme=light", colorScheme: "light" },
   { name: "empty", query: "empty" },
+  {
+    name: "settings-mcp",
+    query: "ls.externalMcpAccess=1",
+    steps: [
+      { press: "Control+,", wait: 800 },
+      { click: "text=MCP", wait: 1000 },
+    ],
+  },
 ];
 
 const browser = await chromium.launch({

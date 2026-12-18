@@ -64,6 +64,26 @@ const fixtureInvoke = async (
   if (command === "harness_spawn" || command === "harness_exec") return null;
   if (command === "home_dir") return "/home/mathys";
   if (command === "harness_kill") return null;
+  if (command === "claude_mcp_list")
+    return "context7: https://mcp.context7.com/mcp (HTTP) - ✓ Connected\n";
+  if (command === "mcp_discover")
+    return [
+      {
+        provider: "claude",
+        name: "context7",
+        scope: "user",
+        configPath: "C:\\Users\\mathys\\.claude.json",
+        transport: "http",
+      },
+    ];
+  if (command === "external_access_configure")
+    return (args as { enabled?: boolean } | undefined)?.enabled
+      ? {
+          command: "C:\\Program Files\\MonoCode\\monocode.exe",
+          args: ["mcp"],
+          accessFile: "C:\\Users\\mathys\\.monocode\\mcp-access.json",
+        }
+      : null;
   if (command === "plugin:app|version") return "0.16.0";
   if (command === "plugin:app|bundle_type") return "nsis";
   if (command === "plugin:window|is_maximized") return false;
