@@ -42,6 +42,7 @@ import {
   type AppSessionListing,
   type AppSessionPlacement,
 } from "../features/agent-app/model/agentApp";
+import { useNarrowWindow } from "../shared/hooks/useNarrowWindow";
 import {
   EXTERNAL_ACTIONS,
   configureExternalAccess,
@@ -1290,10 +1291,29 @@ function Workspace({
     (id: string) => tabProjectsRef.current.get(id),
     [],
   );
-  const [projectRailOpen, setProjectRailOpen] = useState(loadProjectRailOpen);
-  const [sessionSidebarOpen, setSessionSidebarOpen] = useState(
+  const [savedProjectRailOpen, setProjectRailOpen] =
+    useState(loadProjectRailOpen);
+  const [savedSessionSidebarOpen, setSessionSidebarOpen] = useState(
     loadSessionSidebarOpen,
   );
+  // A narrow window starts with both sidebars closed. Toggling them there
+  // only lasts until the window is wide again, and keeps the saved choice.
+  const narrowWindow = useNarrowWindow();
+  const narrowWindowRef = useRef(narrowWindow);
+  narrowWindowRef.current = narrowWindow;
+  const [narrowSidebars, setNarrowSidebars] = useState({
+    rail: false,
+    sessions: false,
+  });
+  useEffect(() => {
+    setNarrowSidebars({ rail: false, sessions: false });
+  }, [narrowWindow]);
+  const projectRailOpen = narrowWindow
+    ? narrowSidebars.rail
+    : savedProjectRailOpen;
+  const sessionSidebarOpen = narrowWindow
+    ? narrowSidebars.sessions
+    : savedSessionSidebarOpen;
   const tabCloseScope = "project" as const;
   const currentProjectDock = findProjectTerminal(projectTerminals, projectCwd);
   const dockVisible = !!currentProjectDock?.open;
@@ -12150,6 +12170,10 @@ function Workspace({
   );
 
   const onToggleSessionSidebar = useCallback(() => {
+    if (narrowWindowRef.current) {
+      setNarrowSidebars((open) => ({ ...open, sessions: !open.sessions }));
+      return;
+    }
     setSessionSidebarOpen((open) => {
       const next = !open;
       saveSessionSidebarOpen(next);
@@ -12162,6 +12186,10 @@ function Workspace({
   const onToggleSidebar = useCallback(() => {
     if (insetLayout) {
       onToggleSessionSidebar();
+      return;
+    }
+    if (narrowWindowRef.current) {
+      setNarrowSidebars((open) => ({ ...open, rail: !open.rail }));
       return;
     }
     setProjectRailOpen((open) => {
@@ -12183,6 +12211,10 @@ function Workspace({
   }, [insetLayout, onToggleSessionSidebar]);
 
   const onToggleProjectRail = useCallback(() => {
+    if (narrowWindowRef.current) {
+      setNarrowSidebars((open) => ({ ...open, rail: !open.rail }));
+      return;
+    }
     setProjectRailOpen((open) => {
       const next = !open;
       saveProjectRailOpen(next);
