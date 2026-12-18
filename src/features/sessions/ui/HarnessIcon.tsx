@@ -4,6 +4,7 @@ import codex from "../../../assets/providers/codex.svg";
 import cursor from "../../../assets/providers/cursor.svg";
 import devin from "../../../assets/providers/devin.svg";
 import fx from "../../../assets/providers/fx.svg";
+import gemini from "../../../assets/providers/gemini.svg";
 import grok from "../../../assets/providers/grok.svg";
 import hermes from "../../../assets/providers/hermes.svg";
 import omp from "../../../assets/providers/omp.svg";
@@ -24,6 +25,7 @@ export const HARNESS_ICONS: Record<HarnessId, string> = {
   hermes,
   antigravity,
   devin,
+  gemini,
 };
 
 /** White marks that must follow `currentColor` so they stay visible in light mode. */

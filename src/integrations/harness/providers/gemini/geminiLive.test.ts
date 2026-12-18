@@ -1,0 +1,266 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const sent: string[] = [];
+const spawns: string[][] = [];
+let onLine: ((line: string) => void) | undefined;
+let onExit: ((code: number | null) => void) | undefined;
+let onStderr: ((line: string) => void) | undefined;
+
+vi.mock("../../core/child", () => ({
+  resolveGeminiBinary: async () => ({ path: "/fake/gemini" }),
+  spawnChild: async (_id: string, _command: string, args: string[]) => {
+    spawns.push(args);
+  },
+  killChild: async () => undefined,
+  unwatchChild: () => undefined,
+  watchChild: (
+    _id: string,
+    line: (value: string) => void,
+    exit: (code: number | null) => void,
+    stderr: (value: string) => void,
+  ) => {
+    onLine = line;
+    onExit = exit;
+    onStderr = stderr;
+  },
+  writeChild: async (_id: string, line: string) => {
+    sent.push(line);
+  },
+}));
+
+const {
+  bindGeminiSession,
+  respondGeminiApproval,
+  sendGeminiTurn,
+  stopGeminiSession,
+} = await import("./gemini");
+const { resetGeminiAcpFlags } = await import("./geminiLaunch");
+import type { HarnessEvent } from "../../core/types";
+
+type Message = {
+  id?: number;
+  method?: string;
+  params?: Record<string, unknown> & { [key: string]: any };
+  result?: Record<string, unknown> & { [key: string]: any };
+};
+
+const parse = (): Message[] => sent.map((line) => JSON.parse(line));
+const last = (method: string) =>
+  parse()
+    .filter((message) => message.method === method)
+    .at(-1)!;
+const count = (method: string) =>
+  parse().filter((message) => message.method === method).length;
+
+function reply(id: number, result: unknown) {
+  onLine!(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}
+
+async function waitFor(predicate: () => boolean, label: string) {
+  for (let index = 0; index < 200; index += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(
+    `timed out waiting for ${label}; sent=${JSON.stringify(parse().map((message) => message.method ?? `reply:${message.id}`))}`,
+  );
+}
+
+const SETUP = {
+  sessionId: "gemini-session-1",
+  modes: {
+    currentModeId: "default",
+    availableModes: [
+      { id: "default", name: "Default" },
+      { id: "autoEdit", name: "Auto Edit" },
+      { id: "yolo", name: "YOLO" },
+      { id: "plan", name: "Plan" },
+    ],
+  },
+  models: {
+    currentModelId: "auto",
+    availableModels: [
+      { modelId: "auto", name: "Auto" },
+      { modelId: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      { modelId: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
+    ],
+  },
+};
+
+describe("Gemini live ACP sequence", () => {
+  beforeEach(() => {
+    sent.length = 0;
+    spawns.length = 0;
+    onLine = undefined;
+    onExit = undefined;
+    onStderr = undefined;
+    resetGeminiAcpFlags();
+  });
+
+  it("falls back to --experimental-acp, then applies model and mode", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendGeminiTurn({
+      sessionId: "gemini-live-fallback",
+      cwd: "/repo",
+      model: "gemini:gemini-2.5-flash",
+      runtimeMode: "auto-accept-edits",
+      text: "inspect this",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+
+    await waitFor(() => count("initialize") === 1, "first initialize");
+    expect(spawns[0]).toEqual(["--acp"]);
+    // An older CLI rejects the switch and exits before answering.
+    onStderr?.("Unknown argument: acp");
+    onExit?.(1);
+
+    await waitFor(() => count("initialize") === 2, "second initialize");
+    expect(spawns[1]).toEqual(["--experimental-acp"]);
+    reply(last("initialize").id!, { protocolVersion: 1 });
+
+    await waitFor(() => count("session/new") === 1, "session/new");
+    reply(last("session/new").id!, SETUP);
+
+    await waitFor(() => count("session/set_model") === 1, "set_model");
+    expect(last("session/set_model").params).toEqual({
+      sessionId: "gemini-session-1",
+      modelId: "gemini-2.5-flash",
+    });
+    reply(last("session/set_model").id!, {});
+
+    await waitFor(() => count("session/set_mode") === 1, "set_mode");
+    expect(last("session/set_mode").params?.modeId).toBe("autoEdit");
+    reply(last("session/set_mode").id!, {});
+
+    await waitFor(() => count("session/prompt") === 1, "session/prompt");
+    expect(last("session/prompt").params?.prompt).toEqual([
+      { type: "text", text: "inspect this" },
+    ]);
+    reply(last("session/prompt").id!, { stopReason: "end_turn" });
+
+    await turn;
+    expect(events).toContainEqual({
+      type: "session.providerBound",
+      providerSessionId: "gemini-session-1",
+    });
+    expect(events.some((event) => event.type === "session.error")).toBe(false);
+    await stopGeminiSession("gemini-live-fallback");
+
+    // The accepted flag is remembered for the next spawn of that binary.
+    const again = sendGeminiTurn({
+      sessionId: "gemini-live-cached",
+      cwd: "/repo",
+      model: "gemini:auto",
+      runtimeMode: "supervised",
+      text: "hi",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+    await waitFor(() => count("initialize") === 3, "cached initialize");
+    expect(spawns[2]).toEqual(["--experimental-acp"]);
+    reply(last("initialize").id!, { protocolVersion: 1 });
+    await waitFor(() => count("session/new") === 2, "cached session/new");
+    reply(last("session/new").id!, SETUP);
+    await waitFor(() => count("session/prompt") === 2, "cached prompt");
+    reply(last("session/prompt").id!, { stopReason: "end_turn" });
+    await again;
+    await stopGeminiSession("gemini-live-cached");
+  });
+
+  it("skips unlisted models and current modes, and answers approvals with Gemini option ids", async () => {
+    const events: HarnessEvent[] = [];
+    const turn = sendGeminiTurn({
+      sessionId: "gemini-live-approval",
+      cwd: "/repo",
+      model: "gemini:gemini-1.0-retired",
+      runtimeMode: "supervised",
+      text: "edit it",
+      attachments: [],
+      onEvent: (event) => events.push(event),
+    });
+
+    await waitFor(() => count("initialize") === 1, "initialize");
+    expect(spawns[0]).toEqual(["--acp"]);
+    reply(last("initialize").id!, { protocolVersion: 1 });
+    await waitFor(() => count("session/new") === 1, "session/new");
+    reply(last("session/new").id!, SETUP);
+
+    await waitFor(() => count("session/prompt") === 1, "session/prompt");
+    expect(count("session/set_model")).toBe(0);
+    expect(count("session/set_mode")).toBe(0);
+
+    onLine!(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "session/request_permission",
+        params: {
+          sessionId: "gemini-session-1",
+          toolCall: {
+            toolCallId: "call-1",
+            title: "Edit main.ts",
+            kind: "edit",
+          },
+          options: [
+            {
+              optionId: "proceed_always",
+              kind: "allow_always",
+              name: "Always",
+            },
+            { optionId: "proceed_once", kind: "allow_once", name: "Allow" },
+            { optionId: "cancel", kind: "reject_once", name: "Reject" },
+          ],
+        },
+      }),
+    );
+    await waitFor(
+      () => events.some((event) => event.type === "approval.requested"),
+      "approval.requested",
+    );
+    respondGeminiApproval("gemini-live-approval", 77, "allow");
+    await waitFor(
+      () => parse().some((message) => message.id === 77 && message.result),
+      "permission response",
+    );
+    expect(parse().find((message) => message.id === 77)?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "proceed_once" },
+    });
+
+    reply(last("session/prompt").id!, { stopReason: "end_turn" });
+    await turn;
+    await stopGeminiSession("gemini-live-approval");
+  });
+
+  it("loads a bound Gemini session instead of creating a new one", async () => {
+    bindGeminiSession("gemini-live-load", "persisted-session", "/repo");
+    const turn = sendGeminiTurn({
+      sessionId: "gemini-live-load",
+      cwd: "/repo",
+      model: "gemini:auto",
+      runtimeMode: "full-access",
+      text: "continue",
+      attachments: [],
+      onEvent: () => undefined,
+    });
+
+    await waitFor(() => count("initialize") === 1, "initialize");
+    reply(last("initialize").id!, { protocolVersion: 1 });
+    await waitFor(() => count("session/load") === 1, "session/load");
+    expect(last("session/load").params?.sessionId).toBe("persisted-session");
+    reply(last("session/load").id!, { modes: SETUP.modes });
+
+    await waitFor(() => count("session/set_mode") === 1, "set_mode");
+    expect(last("session/set_mode").params).toEqual({
+      sessionId: "persisted-session",
+      modeId: "yolo",
+    });
+    reply(last("session/set_mode").id!, {});
+    await waitFor(() => count("session/prompt") === 1, "session/prompt");
+    reply(last("session/prompt").id!, { stopReason: "end_turn" });
+
+    await turn;
+    expect(count("session/new")).toBe(0);
+    await stopGeminiSession("gemini-live-load");
+  });
+});

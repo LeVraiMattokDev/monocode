@@ -195,6 +195,14 @@ export const MODELS: AgentModel[] = [
     name: "Adaptive",
     nativeId: "adaptive",
   },
+  {
+    // Gemini CLI resolves `auto` itself, so the fallback never names a model
+    // the installed version or the user's account cannot run.
+    id: "gemini:auto",
+    harness: "gemini",
+    name: "Auto",
+    nativeId: "auto",
+  },
 ];
 
 export const DEFAULT_MODEL_ID: Record<HarnessId, string> = {
@@ -209,6 +217,7 @@ export const DEFAULT_MODEL_ID: Record<HarnessId, string> = {
   hermes: "hermes:default",
   antigravity: "antigravity:gemini-3.8-flash-high",
   devin: "devin:adaptive",
+  gemini: "gemini:auto",
 };
 
 const FAVORITES_KEY = "monocode.favoriteModels";
@@ -239,6 +248,7 @@ const HARNESS_ORDER: HarnessId[] = [
   "hermes",
   "antigravity",
   "devin",
+  "gemini",
 ];
 
 const EMPTY_MODELS: AgentModel[] = [];
