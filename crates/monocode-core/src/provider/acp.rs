@@ -46,8 +46,16 @@ pub(super) struct State {
     notices: Vec<Event>,
     stale_model: Option<String>,
     mode: Option<&'static str>,
-    /// The model Cursor confirmed switching to in this session.
+    /// The latest model this Cursor session is known to run: reported when
+    /// the session opened, confirmed by a switch, or announced since.
     cursor_model: Option<String>,
+    /// `model` inputs seen per Cursor tool call, kept until the call is
+    /// known to be a subagent (its events may arrive in any order).
+    cursor_tool_models: HashMap<String, String>,
+    /// Cursor tool calls known to be subagents.
+    cursor_agents: std::collections::HashSet<String>,
+    /// A policy refusal raised while reading an update; ends the turn.
+    cursor_refusal: Option<String>,
 }
 
 pub(super) fn configure(command: &mut Command, request: &Request) -> Result<(), String> {
@@ -278,7 +286,18 @@ impl Protocol {
     }
     fn acp_next(&mut self, stdin: &mut impl Write) -> Result<(), String> {
         if let Some((method, params)) = self.acp.options.pop_front() {
+            // Cursor's model is always re-selected: a cached value may be
+            // older than what the provider last switched to.
+            let cursor_model_choice = self.request.kind == Kind::Cursor
+                && self.request.model.as_deref().is_some_and(|model| {
+                    params["value"].as_str() == Some(model)
+                        && (params["configId"] == "model"
+                            || cursor_model_option(&self.acp.setup).is_some_and(|option| {
+                                params["configId"].as_str() == Some(config_id(option))
+                            }))
+                });
             if method == "session/set_config_option"
+                && !cursor_model_choice
                 && self.acp.setup["configOptions"]
                     .as_array()
                     .is_some_and(|options| {
@@ -322,9 +341,7 @@ impl Protocol {
         } else {
             if self.request.kind == Kind::Cursor {
                 // Checked after every setting, on what Cursor will run.
-                let Some(model) =
-                    cursor_current_model(&self.acp.setup, self.acp.cursor_model.as_deref())
-                else {
+                let Some(model) = self.acp.cursor_model.clone() else {
                     return Err("Cursor did not say which model this session runs, so MonoCode stopped the turn rather than risk a model billed at API prices.".into());
                 };
                 if !crate::catalog::cursor_model_allowed(&model) {
@@ -694,9 +711,11 @@ impl Protocol {
                         .or_else(|| tool["tool_call_id"].as_str())
                         .unwrap_or("");
                     let known = self.tools.get(call_id);
-                    let kind = tool["kind"]
+                    let kind_owned = tool["kind"]
                         .as_str()
-                        .or_else(|| self.acp.tool_kinds.get(call_id).map(String::as_str));
+                        .or_else(|| self.acp.tool_kinds.get(call_id).map(String::as_str))
+                        .map(str::to_owned);
+                    let kind = kind_owned.as_deref();
                     let title = match kind {
                         Some("edit" | "delete" | "move") => "Allow file changes?".into(),
                         Some("execute") => "Allow this command?".into(),
@@ -723,10 +742,18 @@ impl Protocol {
                     // Refuse a Cursor subagent on a blocked model before it
                     // launches, whatever the access mode, and stop the turn.
                     if self.request.kind == Kind::Cursor {
-                        if let Some(model) = cursor_subagent_model(tool, kind)
-                            .filter(|model| !crate::catalog::cursor_model_allowed(model))
+                        let title = tool["title"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| self.tools.get(call_id).map(|t| t.name.clone()));
+                        let input = ["rawInput", "raw_input", "input"]
+                            .iter()
+                            .map(|key| tool[*key].clone())
+                            .find(|value| !value.is_null());
+                        let call_id = call_id.to_owned();
+                        if let Some(model) =
+                            self.cursor_note_tool(&call_id, kind, title.as_deref(), input.as_ref())
                         {
-                            let model = model.to_owned();
                             self.respond(
                                 Control {
                                     id,
@@ -807,6 +834,9 @@ impl Protocol {
                 }
                 let params = v["params"].get("notification").unwrap_or(&v["params"]);
                 self.acp_update(params.get("update").unwrap_or(params), &mut events);
+                if let Some(refusal) = self.acp.cursor_refusal.take() {
+                    return Err(refusal);
+                }
             }
             return Ok(events);
         }
@@ -928,6 +958,9 @@ impl Protocol {
                     }
                 } else {
                     self.acp.setup = result.clone();
+                    self.acp.cursor_model = cursor_reported_model(result);
+                    self.acp.cursor_tool_models.clear();
+                    self.acp.cursor_agents.clear();
                     events.push(Event::SessionId(self.acp.session.clone()));
                     if let Some(model) = result["models"]["currentModelId"].as_str() {
                         events.push(Event::Model(model.into()));
@@ -963,6 +996,12 @@ impl Protocol {
                     };
                     if let Some(model) = confirmed {
                         self.acp.cursor_model = Some(model.to_owned());
+                    }
+                    // What Cursor echoes back is newer than what was asked.
+                    if result["configOptions"].is_array() {
+                        if let Some(model) = cursor_option_model(&self.acp.setup) {
+                            self.acp.cursor_model = Some(model);
+                        }
                     }
                 }
                 self.acp_next(stdin)?;
@@ -1042,6 +1081,23 @@ impl Protocol {
                 if let Some(kind) = tool["kind"].as_str() {
                     self.acp.tool_kinds.insert(id.into(), kind.into());
                 }
+                if self.request.kind == Kind::Cursor {
+                    let kind = self.acp.tool_kinds.get(id).cloned();
+                    let title = tool["title"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| self.tools.get(id).map(|call| call.name.clone()));
+                    let input = tool
+                        .get("rawInput")
+                        .or_else(|| tool.get("raw_input"))
+                        .or_else(|| tool.get("input"));
+                    if let Some(model) =
+                        self.cursor_note_tool(id, kind.as_deref(), title.as_deref(), input)
+                    {
+                        self.acp.cursor_refusal = Some(cursor_model_refusal(&model));
+                        return;
+                    }
+                }
                 let call = self.tools.entry(id.into()).or_insert_with(|| {
                     ToolCall::new(
                         id,
@@ -1107,13 +1163,25 @@ impl Protocol {
                 usage_events(update, events);
             }
             "current_model_update" => {
-                if let Some(model) = update["currentModelId"].as_str() {
+                if let Some(model) = update["currentModelId"]
+                    .as_str()
+                    .or_else(|| update["current_model_id"].as_str())
+                    .or_else(|| update["modelId"].as_str())
+                {
                     events.push(Event::Model(model.into()));
+                    if self.request.kind == Kind::Cursor {
+                        self.cursor_note_model(model.to_owned());
+                    }
                 }
             }
             "config_option_update" | "config_options_update" => {
                 if update["configOptions"].is_array() {
                     self.acp.setup["configOptions"] = update["configOptions"].clone();
+                    if self.request.kind == Kind::Cursor {
+                        if let Some(model) = cursor_option_model(&self.acp.setup) {
+                            self.cursor_note_model(model);
+                        }
+                    }
                 }
             }
             "plan" => {
@@ -1493,32 +1561,110 @@ fn cursor_model_refusal(model: &str) -> String {
     )
 }
 
-/// The model a Cursor subagent request asks for. Only the agent tool counts,
-/// named by its kind or its input; any other tool's `model` input is its own
-/// parameter. An unset or inherited model keeps the parent's, already allowed.
-fn cursor_subagent_model<'a>(tool: &'a Value, kind: Option<&str>) -> Option<&'a str> {
-    let input = ["rawInput", "raw_input", "input"]
-        .iter()
-        .map(|key| &tool[*key])
-        .find(|value| value.is_object())?;
-    let is_agent = |name: &str| {
-        matches!(
-            name.trim().to_ascii_lowercase().as_str(),
-            "agent" | "task" | "subagent"
-        )
-    };
-    let named = ["_toolName", "toolName", "tool_name", "name"]
-        .iter()
-        .filter_map(|key| input[*key].as_str())
-        .next()
-        .is_some_and(is_agent);
-    if !named && !kind.is_some_and(is_agent) {
-        return None;
+fn is_agent_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "agent" | "task" | "subagent"
+    )
+}
+
+/// True when a Cursor tool call is a subagent: by its kind, by the tool name
+/// in its input, or, for an untyped call, by a title like "Task: ...".
+fn cursor_is_agent_tool(kind: Option<&str>, title: Option<&str>, input: Option<&Value>) -> bool {
+    if kind.is_some_and(is_agent_name) {
+        return true;
     }
-    input["model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
+    let named = input.is_some_and(|input| {
+        ["_toolName", "toolName", "tool_name", "name"]
+            .iter()
+            .filter_map(|key| input[*key].as_str())
+            .next()
+            .is_some_and(is_agent_name)
+    });
+    if named {
+        return true;
+    }
+    if kind.is_some_and(|kind| !kind.trim().is_empty() && !kind.eq_ignore_ascii_case("other")) {
+        return false;
+    }
+    title.is_some_and(|title| {
+        let title = title.trim().to_ascii_lowercase();
+        ["agent", "task", "subagent"].iter().any(|word| {
+            title.strip_prefix(word).is_some_and(|rest| {
+                !rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+    })
+}
+
+impl Protocol {
+    /// Records what one event says about a Cursor tool call and returns the
+    /// blocked model when the call is a subagent asking for one. Arguments
+    /// and the subagent marker may come in different events, so both are
+    /// remembered per call.
+    fn cursor_note_tool(
+        &mut self,
+        id: &str,
+        kind: Option<&str>,
+        title: Option<&str>,
+        input: Option<&Value>,
+    ) -> Option<String> {
+        let parsed;
+        let input = match input {
+            Some(Value::String(text)) => {
+                parsed = serde_json::from_str::<Value>(text).ok();
+                parsed.as_ref()
+            }
+            other => other,
+        };
+        let model = input
+            .and_then(|input| input["model"].as_str())
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
+        let agent = cursor_is_agent_tool(kind, title, input);
+        let model = if id.is_empty() {
+            model.filter(|_| agent)
+        } else {
+            if agent {
+                self.acp.cursor_agents.insert(id.to_owned());
+            }
+            if let Some(model) = model {
+                self.acp.cursor_tool_models.insert(id.to_owned(), model);
+            }
+            self.acp
+                .cursor_agents
+                .contains(id)
+                .then(|| self.acp.cursor_tool_models.get(id).cloned())
+                .flatten()
+        };
+        // An inherited model is the parent's, which is already checked.
+        model.filter(|model| {
+            !model.eq_ignore_ascii_case("inherit") && !crate::catalog::cursor_model_allowed(model)
+        })
+    }
+    /// Takes in a model Cursor announced on its own, so that the next prompt
+    /// is checked against it, and ends a turn that moved to a blocked model.
+    fn cursor_note_model(&mut self, model: String) {
+        self.acp.setup["models"]["currentModelId"] = json!(model);
+        let option = cursor_model_option(&self.acp.setup).map(|o| config_id(o).to_owned());
+        if let (Some(option), Some(options)) =
+            (option, self.acp.setup["configOptions"].as_array_mut())
+        {
+            for entry in options {
+                if config_id(entry) == option {
+                    entry["currentValue"] = json!(model);
+                }
+            }
+        }
+        if !crate::catalog::cursor_model_allowed(&model) {
+            self.acp.cursor_refusal = Some(cursor_model_refusal(&model));
+        }
+        self.acp.cursor_model = Some(model);
+    }
 }
 
 fn cursor_model_option(setup: &Value) -> Option<&Value> {
@@ -1533,16 +1679,21 @@ fn cursor_model_option(setup: &Value) -> Option<&Value> {
         })
 }
 
-/// The model a Cursor session will run the next prompt on, as last reported.
-/// The model option's value wins, then a switch Cursor confirmed, then the
-/// model the session reported when it opened.
-fn cursor_current_model(setup: &Value, confirmed: Option<&str>) -> Option<String> {
+fn cursor_option_model(setup: &Value) -> Option<String> {
     cursor_model_option(setup)
         .and_then(|option| option["currentValue"].as_str())
-        .or(confirmed)
-        .or_else(|| setup["models"]["currentModelId"].as_str())
         .filter(|model| !model.is_empty())
         .map(str::to_owned)
+}
+
+/// The model a Cursor session says it runs when it opens.
+fn cursor_reported_model(setup: &Value) -> Option<String> {
+    cursor_option_model(setup).or_else(|| {
+        setup["models"]["currentModelId"]
+            .as_str()
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 /// Records a value Cursor accepted without echoing its options back.
@@ -1972,6 +2123,143 @@ mod tests {
                 "{input}"
             );
         }
+    }
+    fn cursor_update(p: &mut Protocol, update: Value) -> Result<Vec<Event>, String> {
+        p.frame(
+            json!({"method":"session/update","params":{"sessionId":"s","update":update}}),
+            &mut Vec::new(),
+        )
+    }
+    /// Runs a Cursor turn up to its prompt and returns the prompt request.
+    fn cursor_until_prompt(p: &mut Protocol, out: &mut Vec<u8>) -> Result<Value, String> {
+        loop {
+            let request = last(out);
+            if request["method"] == "session/prompt" {
+                return Ok(request);
+            }
+            p.frame(json!({"id":request["id"],"result":{}}), out)?;
+        }
+    }
+    #[test]
+    fn cursor_reselects_the_model_after_the_provider_switched_on_its_own() {
+        // Turn 1 runs on Composer, then Cursor announces another model.
+        let (mut p, mut out, events) = cursor_session(
+            Some("composer-2"),
+            json!({"configOptions":[{"id":"model","category":"model","currentValue":"composer-2"}]}),
+        );
+        events.unwrap();
+        // Even though the cache says Composer, the model is selected again.
+        let select = last(&mut out);
+        assert_eq!(select["method"], "session/set_config_option");
+        assert_eq!(select["params"]["value"], "composer-2");
+        p.frame(json!({"id":select["id"],"result":{}}), &mut out)
+            .unwrap();
+        let prompt = cursor_until_prompt(&mut p, &mut out).unwrap();
+        // The switch lands mid-turn on a blocked model: the turn ends.
+        let error = cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"current_model_update","currentModelId":"claude-opus-5"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("claude-opus-5"));
+        let _ = prompt;
+        // Turn 2 on the same session with no model requested: the stale
+        // setup must not pass for Composer.
+        p.request.model = None;
+        p.acp.stage = Stage::Configure;
+        let error = p.acp_resume_warm(&mut out).unwrap_err();
+        assert!(error.contains("claude-opus-5"), "{error}");
+        // With Composer requested again, it is re-selected before the prompt.
+        p.request.model = Some("composer-2".into());
+        p.acp_resume_warm(&mut out).unwrap();
+        let select = last(&mut out);
+        assert_eq!(select["method"], "session/set_config_option");
+        assert_eq!(select["params"]["value"], "composer-2");
+        p.frame(json!({"id":select["id"],"result":{}}), &mut out)
+            .unwrap();
+        cursor_until_prompt(&mut p, &mut out).unwrap();
+    }
+    #[test]
+    fn cursor_takes_a_model_announced_through_config_options() {
+        let (mut p, mut out, events) = cursor_session(
+            Some("composer-2"),
+            json!({"configOptions":[{"id":"model","category":"model","currentValue":"composer-2"}]}),
+        );
+        events.unwrap();
+        let select = last(&mut out);
+        p.frame(json!({"id":select["id"],"result":{}}), &mut out)
+            .unwrap();
+        cursor_until_prompt(&mut p, &mut out).unwrap();
+        let error = cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","currentValue":"gpt-5.4"}]}),
+        )
+        .unwrap_err();
+        assert!(error.contains("gpt-5.4"));
+        // An allowed switch is taken in without ending the turn.
+        p.acp.cursor_model = Some("composer-2".into());
+        cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"current_model_update","currentModelId":"grok-4.6"}),
+        )
+        .unwrap();
+        assert_eq!(p.acp.cursor_model.as_deref(), Some("grok-4.6"));
+    }
+    fn cursor_prompting() -> Protocol {
+        let mut p = protocol(Kind::Cursor);
+        p.acp.stage = Stage::Prompt;
+        p.acp.session = "s".into();
+        p.request.settings.access = AccessMode::FullAccess;
+        p
+    }
+    #[test]
+    fn cursor_stops_a_titled_subagent_whose_first_event_alone_names_the_model() {
+        // kind "other", a "Task: ..." title and no tool name in the input.
+        let mut p = cursor_prompting();
+        let error = cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","kind":"other","title":"Task: Explore auth","rawInput":{"description":"Explore auth","model":"claude-opus-5"}}),
+        )
+        .unwrap_err();
+        assert!(error.contains("claude-opus-5"));
+    }
+    #[test]
+    fn cursor_denies_a_bare_permission_for_a_subagent_whose_arguments_came_first() {
+        let mut p = cursor_prompting();
+        // The arguments arrive before anything marks the call as a subagent.
+        cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","kind":"other","title":"Working","rawInput":{"description":"Explore auth","model":"gpt-5.4"}}),
+        )
+        .unwrap();
+        // The permission only repeats the id; the title now marks a task.
+        let mut out = Vec::new();
+        let error = p
+            .frame(json!({"id":5,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"t","title":"Task: Explore auth"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}), &mut out)
+            .unwrap_err();
+        assert!(error.contains("gpt-5.4"));
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "no");
+    }
+    #[test]
+    fn cursor_stops_a_named_subagent_at_its_first_event_and_lets_other_tools_run() {
+        let mut p = cursor_prompting();
+        let error = cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","kind":"other","rawInput":{"_toolName":"task","model":"claude-opus-5"}}),
+        )
+        .unwrap_err();
+        assert!(error.contains("claude-opus-5"));
+        // An ordinary tool with a model input, then a bare permission for it.
+        let mut p = cursor_prompting();
+        cursor_update(
+            &mut p,
+            json!({"sessionUpdate":"tool_call","toolCallId":"m","kind":"other","title":"Generate image","rawInput":{"_toolName":"mcp_image","model":"gpt-image-2"}}),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        p.frame(json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"m"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}), &mut out)
+            .unwrap();
+        assert_eq!(last(&mut out)["result"]["outcome"]["optionId"], "yes");
     }
     #[test]
     fn cursor_planning_denies_execution_without_requiring_a_session_mode() {
